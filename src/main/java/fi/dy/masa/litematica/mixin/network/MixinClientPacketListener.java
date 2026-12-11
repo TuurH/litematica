@@ -8,6 +8,7 @@ import fi.dy.masa.litematica.Litematica;
 import fi.dy.masa.litematica.config.Configs;
 import fi.dy.masa.litematica.data.DataManager;
 import fi.dy.masa.litematica.data.EntityDataManager;
+import fi.dy.masa.litematica.schematic.verifier.SchematicVerifier;
 import fi.dy.masa.litematica.util.SchematicWorldRefresher;
 import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
@@ -33,7 +34,8 @@ public abstract class MixinClientPacketListener
         }
 
         DataManager.getSchematicPlacementManager().onClientChunkLoad(chunkX, chunkZ);
-        // TODO verifier updates?
+        // A (re)loaded chunk may have changed while it was out of range; recheck it if it was verified.
+        SchematicVerifier.markVerifierChunkChanged(chunkX, chunkZ);
     }
 
     @Inject(method = "handleForgetLevelChunk", at = @At("RETURN"))

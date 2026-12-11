@@ -8,7 +8,7 @@ plus an independent server companion. Both use the upstream LGPLv3 license.
 
 | Location | Install |
 | --- | --- |
-| Client | Replace the existing Litematica jar with `litematica-fabric-26.3-CLIENT-0.29.2+chunkprovider.3.jar`. Keep MaLiLib 0.30.3 or compatible 0.30.x. Install Fabric API 0.166.2+26.3. |
+| Client | Replace the existing Litematica jar with `litematica-fabric-26.3-CLIENT-0.29.2+chunkprovider.4.jar`. Keep MaLiLib 0.30.3 or compatible 0.30.x. Install Fabric API 0.166.2+26.3. |
 | Server | Add `litematica-chunk-provider-SERVER-1.1.0+26.3.jar` and Fabric API 0.166.2+26.3 to `mods`, then restart. The server does not need Litematica or MaLiLib. |
 
 Minecraft 26.3, Fabric Loader 0.19.5 and Java 25 are the build/test targets.
@@ -169,3 +169,18 @@ Verifier rendering and the upstream line-width default are unchanged. Set Visual
 - The server companion is unchanged (byte-identical to 1.1.0); only its file name now says SERVER.
 - Integration test server needs a view distance below 10 (for example `view-distance=6`), otherwise the
   visible-capture stage sees a chunk that vanilla loaded normally.
+
+## chunkprovider.4
+
+- Verifier rechecks now follow every change the client world actually applies, not only block-update
+  packets. Blocks you place or break yourself are predicted by the client and the server's final state is
+  applied later when the prediction is acknowledged (for example a different facing with accurate/easy
+  placement); that final state was never rechecked, leaving stale or missing highlights nearby.
+- Chunks that are (re)loaded on the client are rechecked if they were already verified, so changes made
+  while a chunk was out of view distance are picked up when you return.
+- The highlight list holds the closest `verifierErrorHilightMaxPositions` mismatches. It was only rebuilt
+  around the player's position at the last recheck or selection change, so after walking away the
+  mismatches next to you could be missing. It now follows the player (rebuilt after moving 2 blocks).
+- Building that list selects the nearest positions with a bounded heap instead of sorting every selected
+  position twice, and rebuilds are rate-limited by their own cost (at least 50 ms, at most 2 s apart), so
+  huge selections no longer stall the client on every block change.

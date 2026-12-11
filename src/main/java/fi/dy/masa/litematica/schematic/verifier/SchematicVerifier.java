@@ -54,11 +54,16 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
     private final Object2IntOpenHashMap<BlockState> correctStateCounts = new Object2IntOpenHashMap<>();
     private final Object2ObjectOpenHashMap<BlockPos, BlockMismatch> blockMismatches = new Object2ObjectOpenHashMap<>();
     private final HashSet<Pair<BlockState, BlockState>> ignoredMismatches = new HashSet<>();
-    private final List<BlockPos> missingBlocksPositionsClosest = new ArrayList<>();
-    private final List<BlockPos> extraBlocksPositionsClosest = new ArrayList<>();
-    private final List<BlockPos> mismatchedBlocksPositionsClosest = new ArrayList<>();
-    private final List<BlockPos> mismatchedStatesPositionsClosest = new ArrayList<>();
-    private final List<BlockPos> diffBlocksPositionsClosest = new ArrayList<>();
+    /** Render priority for equally distant positions. */
+    private static final MismatchType[] RENDER_ORDER = { MismatchType.WRONG_BLOCK, MismatchType.DIFF_BLOCK,
+            MismatchType.WRONG_STATE, MismatchType.EXTRA, MismatchType.MISSING };
+    /** Rebuild the closest-positions overlay after the player moved this far (squared blocks). */
+    private static final int OVERLAY_MOVE_DIST_SQ = 4;
+    private static final long OVERLAY_MIN_INTERVAL_NS = 50_000_000L;
+    private static final long OVERLAY_MAX_INTERVAL_NS = 2_000_000_000L;
+    private boolean overlaysDirty;
+    private long nextOverlayUpdateNanos;
+    @Nullable private BlockPos lastOverlayCenter;
     private final Set<MismatchType> selectedCategories = new HashSet<>();
     private final HashMultimap<MismatchType, BlockMismatch> selectedEntries = HashMultimap.create();
     private final Set<ChunkPos> requiredChunks = new HashSet<>();
@@ -111,6 +116,15 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
 	    {
 		    activeVerifier.markBlockChanged(pos);
 	    }
+    }
+
+    public static void markVerifierChunkChanged(int chunkX, int chunkZ)
+    {
+        ChunkPos pos = new ChunkPos(chunkX, chunkZ);
+        for (SchematicVerifier activeVerifier : ACTIVE_VERIFIERS)
+        {
+            activeVerifier.markChunkChanged(pos);
+        }
     }
 
     @Override
@@ -306,6 +320,7 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
         {
             this.verifyChunks(profiler);
             this.checkChangedPositions(profiler);
+            this.refreshOverlaysIfNeeded();
         }
         catch (Exception e)
         {
@@ -450,6 +465,9 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
         this.selectedEntries.clear();
         this.mismatchBlockPositionsForRender.clear();
         this.mismatchPositionsForRender.clear();
+        this.overlaysDirty = false;
+        this.nextOverlayUpdateNanos = 0L;
+        this.lastOverlayCenter = null;
 
         ACTIVE_VERIFIERS.remove(this);
         TaskScheduler.getInstanceClient().removeTask(this);
@@ -461,7 +479,12 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
     public void markBlockChanged(BlockPos pos)
     {
         if (this.verificationStarted && !this.verificationActive && !this.finished) return;
-        ChunkPos chunk = ChunkPos.containing(pos);
+        this.markChunkChanged(ChunkPos.containing(pos));
+    }
+
+    public void markChunkChanged(ChunkPos chunk)
+    {
+        if (this.verificationStarted && !this.verificationActive && !this.finished) return;
         if (this.chunkTallies.containsKey(chunk) || this.scanJobs.containsKey(chunk)) this.recheckChunks.add(chunk);
     }
 
@@ -487,7 +510,7 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
         }
         if (processed > 0)
         {
-            this.updateMismatchOverlays();
+            this.overlaysDirty = true;
             if (this.recheckChunks.isEmpty()) this.notifyListener();
         }
         } finally { profiler.pop(); }
@@ -642,7 +665,7 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
                     if (this.remote != null) this.remote.release(pos);
                 }
             }
-            if (checked) { this.updateRequiredChunksStringList(); this.updateMismatchOverlays(); }
+            if (checked) { this.updateRequiredChunksStringList(); this.overlaysDirty = true; }
             if (this.requiredChunks.isEmpty() && this.scanJobs.isEmpty())
             {
                 this.verificationActive = false; this.verificationStarted = false; this.finished = true;
@@ -881,16 +904,32 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
         }
     }
 
+    /**
+     * The highlight list only holds the closest {@code verifierErrorHilightMaxPositions} mismatches, relative to
+     * the player position at the time it is built. Rebuild it after rechecks (dirty) and when the player has moved,
+     * otherwise mismatches right next to the player can be missing from the overlay. Large selections are
+     * rebuilt less often, so the rebuild cost stays a small fraction of the frame time.
+     */
+    private void refreshOverlaysIfNeeded()
+    {
+        if (this.mc.player == null || System.nanoTime() < this.nextOverlayUpdateNanos) return;
+        boolean hasSelection = !this.selectedCategories.isEmpty() || !this.selectedEntries.isEmpty();
+        boolean moved = this.lastOverlayCenter == null ||
+                this.lastOverlayCenter.distSqr(BlockPos.containing(this.mc.player.position())) >= OVERLAY_MOVE_DIST_SQ;
+        if (this.overlaysDirty || (hasSelection && moved)) this.updateMismatchOverlays();
+    }
+
     private void updateMismatchOverlays()
     {
         if (this.mc.player != null)
         {
+            long start = System.nanoTime();
             int maxEntries = Configs.InfoOverlays.VERIFIER_ERROR_HIGHLIGHT_MAX_POSITIONS.getIntegerValue();
 
-            // This needs to happen first
             BlockPos centerPos = BlockPos.containing(this.mc.player.position());
-            this.updateClosestPositions(centerPos, maxEntries);
             this.combineClosestPositions(centerPos, maxEntries);
+            this.overlaysDirty = false;
+            this.lastOverlayCenter = centerPos;
 
             // Only one category selected, show the title
             if (this.verificationActive && this.selectedCategories.isEmpty() && this.selectedEntries.isEmpty())
@@ -906,103 +945,76 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
             {
                 this.updateMismatchPositionStringList(null, this.mismatchPositionsForRender);
             }
+
+            long elapsed = System.nanoTime() - start;
+            this.nextOverlayUpdateNanos = System.nanoTime() +
+                    Math.clamp(elapsed * 10, OVERLAY_MIN_INTERVAL_NS, OVERLAY_MAX_INTERVAL_NS);
         }
     }
 
-    private void updateClosestPositions(BlockPos centerPos, int maxEntries)
-    {
-        PositionUtils.BLOCK_POS_COMPARATOR.setReferencePosition(centerPos);
-        PositionUtils.BLOCK_POS_COMPARATOR.setClosestFirst(true);
-
-        this.addAndSortPositions(MismatchType.DIFF_BLOCK,   this.diffBlocksPositions, this.diffBlocksPositionsClosest, maxEntries);
-        this.addAndSortPositions(MismatchType.WRONG_BLOCK,  this.wrongBlocksPositions, this.mismatchedBlocksPositionsClosest, maxEntries);
-        this.addAndSortPositions(MismatchType.WRONG_STATE,  this.wrongStatesPositions, this.mismatchedStatesPositionsClosest, maxEntries);
-        this.addAndSortPositions(MismatchType.EXTRA,        this.extraBlocksPositions, this.extraBlocksPositionsClosest, maxEntries);
-        this.addAndSortPositions(MismatchType.MISSING,      this.missingBlocksPositions, this.missingBlocksPositionsClosest, maxEntries);
-    }
-
-    private void addAndSortPositions(MismatchType type,
-            HashMultimap<Pair<BlockState, BlockState>, BlockPos> sourceMap,
-            List<BlockPos> listOut, int maxEntries)
-    {
-        listOut.clear();
-
-        //List<BlockPos> tempList = new ArrayList<>();
-
-        if (this.selectedCategories.contains(type))
-        {
-            listOut.addAll(sourceMap.values());
-        }
-        else
-        {
-            Collection<BlockMismatch> mismatches = this.selectedEntries.get(type);
-
-            for (BlockMismatch mismatch : mismatches)
-            {
-                MUTABLE_PAIR.setLeft(mismatch.stateExpected);
-                MUTABLE_PAIR.setRight(mismatch.stateFound);
-                listOut.addAll(sourceMap.get(MUTABLE_PAIR));
-            }
-        }
-
-        listOut.sort(PositionUtils.BLOCK_POS_COMPARATOR);
-
-        /*
-        final int max = Math.min(maxEntries, tempList.size());
-
-        for (int i = 0; i < max; ++i)
-        {
-            listOut.add(tempList.get(i));
-        }
-        */
-    }
-
+    /**
+     * Keeps the {@code maxEntries} selected mismatch positions closest to {@code centerPos}, closest first.
+     * Uses a bounded max-heap instead of sorting every selected position, which matters when a selected
+     * category holds millions of positions.
+     */
     private void combineClosestPositions(BlockPos centerPos, int maxEntries)
     {
         this.mismatchPositionsForRender.clear();
         this.mismatchBlockPositionsForRender.clear();
 
-        List<MismatchRenderPos> tempList = new ArrayList<>();
-
-        this.getMismatchRenderPositionFor(MismatchType.WRONG_BLOCK, tempList);
-        this.getMismatchRenderPositionFor(MismatchType.DIFF_BLOCK, tempList);
-        this.getMismatchRenderPositionFor(MismatchType.WRONG_STATE, tempList);
-        this.getMismatchRenderPositionFor(MismatchType.EXTRA, tempList);
-        this.getMismatchRenderPositionFor(MismatchType.MISSING, tempList);
-
-        tempList.sort(new RenderPosComparator(centerPos, true));
-
-        final int max = Math.min(maxEntries, tempList.size());
-
-        for (int i = 0; i < max; ++i)
+        if (maxEntries <= 0)
         {
-            MismatchRenderPos entry = tempList.get(i);
+            return;
+        }
+
+        // Head = the farthest of the positions kept so far
+        PriorityQueue<MismatchRenderPos> closest = new PriorityQueue<>(new RenderPosComparator(centerPos, false));
+
+        for (MismatchType type : RENDER_ORDER)
+        {
+            HashMultimap<Pair<BlockState, BlockState>, BlockPos> sourceMap = this.getMapForMismatchType(type);
+
+            if (this.selectedCategories.contains(type))
+            {
+                for (BlockPos pos : sourceMap.values())
+                {
+                    offerClosest(closest, type, pos, centerPos, maxEntries);
+                }
+            }
+            else
+            {
+                for (BlockMismatch mismatch : this.selectedEntries.get(type))
+                {
+                    for (BlockPos pos : sourceMap.get(Pair.of(mismatch.stateExpected, mismatch.stateFound)))
+                    {
+                        offerClosest(closest, type, pos, centerPos, maxEntries);
+                    }
+                }
+            }
+        }
+
+        List<MismatchRenderPos> sorted = new ArrayList<>(closest);
+        sorted.sort(new RenderPosComparator(centerPos, true));
+
+        for (MismatchRenderPos entry : sorted)
+        {
             this.mismatchPositionsForRender.add(entry);
             this.mismatchBlockPositionsForRender.add(entry.pos);
         }
     }
 
-    private void getMismatchRenderPositionFor(MismatchType type, List<MismatchRenderPos> listOut)
+    private static void offerClosest(PriorityQueue<MismatchRenderPos> closest, MismatchType type,
+                                     BlockPos pos, BlockPos centerPos, int maxEntries)
     {
-        List<BlockPos> list = this.getClosestMismatchedPositionsFor(type);
-
-        for (BlockPos pos : list)
+        if (closest.size() < maxEntries)
         {
-            listOut.add(new MismatchRenderPos(type, pos));
+            closest.add(new MismatchRenderPos(type, pos));
         }
-    }
-
-    private List<BlockPos> getClosestMismatchedPositionsFor(MismatchType type)
-    {
-        return switch (type)
+        else if (pos.distSqr(centerPos) < closest.peek().pos.distSqr(centerPos))
         {
-            case MISSING -> this.missingBlocksPositionsClosest;
-            case EXTRA -> this.extraBlocksPositionsClosest;
-            case WRONG_BLOCK -> this.mismatchedBlocksPositionsClosest;
-            case WRONG_STATE -> this.mismatchedStatesPositionsClosest;
-            case DIFF_BLOCK -> this.diffBlocksPositionsClosest;
-            default -> Collections.emptyList();
-        };
+            closest.poll();
+            closest.add(new MismatchRenderPos(type, pos));
+        }
     }
 
     private void updateMismatchPositionStringList(@Nullable MismatchType mismatchType, List<MismatchRenderPos> positionList)

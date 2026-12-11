@@ -33,12 +33,21 @@ public abstract class MixinClientLevel extends Level
     @Inject(method = "setServerVerifiedBlockState", at = @At("HEAD"))
     private void litematica_onHandleBlockUpdate(BlockPos pos, BlockState blockState, int updateFlag, CallbackInfo ci)
     {
-        SchematicVerifier.markVerifierBlockChanges(pos);
-
         if (Configs.Visuals.ENABLE_RENDERING.getBooleanValue() &&
             Configs.Visuals.ENABLE_SCHEMATIC_RENDERING.getBooleanValue())
         {
             SchematicWorldRefresher.INSTANCE.markSchematicChunkForRenderUpdate(pos);
         }
+    }
+
+    /**
+     * Called by Level#setBlock after the chunk has actually changed, for server updates as well as
+     * locally predicted changes and the server state applied when a prediction is acknowledged
+     * (syncBlockState). The setServerVerifiedBlockState hook alone misses the latter two.
+     */
+    @Inject(method = "setBlocksDirty", at = @At("HEAD"))
+    private void litematica_onBlockChanged(BlockPos pos, BlockState oldState, BlockState newState, CallbackInfo ci)
+    {
+        SchematicVerifier.markVerifierBlockChanges(pos);
     }
 }
