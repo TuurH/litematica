@@ -1,5 +1,5 @@
 plugins {
-	id 'net.fabricmc.fabric-loom' version '1.18.+'
+	id 'net.fabricmc.fabric-loom' version '1.18.4'
 	id 'maven-publish'
 }
 
@@ -21,6 +21,9 @@ repositories {
 }
 
 dependencies {
+	testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
+	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+	implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
 	minecraft "com.mojang:minecraft:${project.minecraft_version}"
 	implementation "net.fabricmc:fabric-loader:${project.fabric_loader_version}"
 	implementation "com.google.code.findbugs:jsr305:3.0.2"
@@ -40,9 +43,13 @@ dependencies {
 //	runtimeOnly 'me.fallenbreath:mixin-auditor:0.2.0-u'
 }
 
+test { useJUnitPlatform() }
+
+sourceSets.main.java.srcDir 'chunk-provider-common/src/main/java'
+
 base {
 	group = project.group + "." + project.mod_id
-	archivesName = project.mod_file_name + '-' + project.minecraft_version_out
+	archivesName = project.mod_file_name + '-' + project.minecraft_version_out + '-CLIENT'
 	version = project.mod_version
 
 	if (version.endsWith('-dev')) {

@@ -1,0 +1,12 @@
+{
+ "schemaVersion": 1,
+ "id": "litematica_chunk_provider_test",
+ "version": "1.0.0",
+ "name": "Chunk provider integration tests (development only)",
+ "environment": "*",
+ "entrypoints": {
+   "main": ["be.tuur.litematica.provider.test.ServerFixtures"],
+   "client": ["be.tuur.litematica.provider.test.ClientChecks"]
+ },
+ "depends": {"minecraft": "26.3", "fabric-api": "*"}
+}

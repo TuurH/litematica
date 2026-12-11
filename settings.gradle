@@ -7,3 +7,6 @@ pluginManagement {
 		gradlePluginPortal()
 	}
 }
+
+include 'chunk-provider-server'
+if (providers.gradleProperty('integrationTests').isPresent()) include 'integration-tests'

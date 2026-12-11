@@ -96,6 +96,10 @@ public abstract class TaskProcessChunkBase extends TaskBase
                 ++processed;
             }
             profiler.pop();
+            if (System.nanoTime() - fi.dy.masa.litematica.data.DataManager.getClientTickStartTime() > 25_000_000L)
+            {
+                break;
+            }
         }
 
         if (processed > 0)

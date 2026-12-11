@@ -1,0 +1,22 @@
+plugins {
+    id 'net.fabricmc.fabric-loom'
+}
+version = '1.1.0+26.3'
+group = 'be.tuur.litematica'
+base.archivesName = 'litematica-chunk-provider-SERVER'
+dependencies {
+    minecraft "com.mojang:minecraft:${rootProject.minecraft_version}"
+    implementation "net.fabricmc:fabric-loader:${rootProject.fabric_loader_version}"
+    implementation "net.fabricmc.fabric-api:fabric-api:${rootProject.fabric_api_version}"
+}
+sourceSets.main.java.srcDir '../chunk-provider-common/src/main/java'
+java {
+    sourceCompatibility = JavaVersion.VERSION_25
+    targetCompatibility = JavaVersion.VERSION_25
+    withSourcesJar()
+}
+processResources {
+    inputs.property 'version', project.version
+    filesMatching('fabric.mod.json') { expand version: project.version }
+}
+jar { from(rootProject.file('LICENSE')) }

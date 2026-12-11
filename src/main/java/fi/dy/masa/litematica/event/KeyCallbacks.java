@@ -96,6 +96,7 @@ public class KeyCallbacks
         Hotkeys.OPEN_GUI_SCHEMATIC_PLACEMENTS.getKeybind().setCallback(callbackHotkeys);
         Hotkeys.OPEN_GUI_SCHEMATIC_PROJECTS.getKeybind().setCallback(callbackHotkeys);
         Hotkeys.OPEN_GUI_SCHEMATIC_VERIFIER.getKeybind().setCallback(callbackHotkeys);
+        Hotkeys.REFRESH_VERIFIER_LOADED_CHUNKS.getKeybind().setCallback(callbackHotkeys);
         Hotkeys.OPEN_GUI_SELECTION_MANAGER.getKeybind().setCallback(callbackHotkeys);
         Hotkeys.OPEN_GUI_SETTINGS.getKeybind().setCallback(callbackHotkeys);
         Hotkeys.PICK_BLOCK_FIRST.getKeybind().setCallback(callbackHotkeys);
@@ -386,6 +387,13 @@ public class KeyCallbacks
                     InfoUtils.showGuiOrInGameMessage(MessageType.ERROR, "litematica.message.error.no_placement_selected");
                 }
 
+                return true;
+            }
+            else if (key == Hotkeys.REFRESH_VERIFIER_LOADED_CHUNKS.getKeybind())
+            {
+                SchematicPlacement placement = DataManager.getSchematicPlacementManager().getSelectedSchematicPlacement();
+                if (placement == null || !placement.getSchematicVerifier().refreshLoadedChunks())
+                    InfoUtils.showGuiOrInGameMessage(MessageType.ERROR, "litematica.message.verifier_start_before_refresh");
                 return true;
             }
             else if (key == Hotkeys.OPEN_GUI_SCHEMATIC_VERIFIER.getKeybind())

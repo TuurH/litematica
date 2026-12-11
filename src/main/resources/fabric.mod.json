@@ -36,6 +36,7 @@
 
     "depends": {
         "minecraft": ">=26.3 <26.4",
+        "fabric-api": "*",
         "malilib": ">=0.30.3- <0.31.0-"
     },
     "breaks": {

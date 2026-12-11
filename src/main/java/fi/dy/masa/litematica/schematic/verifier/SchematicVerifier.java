@@ -1,8 +1,9 @@
 package fi.dy.masa.litematica.schematic.verifier;
 
 import java.util.*;
+import java.util.concurrent.*;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 import javax.annotation.Nullable;
-import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.HashMultimap;
 import com.google.common.collect.Lists;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
@@ -45,11 +46,11 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
     private static final BlockPos.MutableBlockPos MUTABLE_POS = new BlockPos.MutableBlockPos();
     private static final List<SchematicVerifier> ACTIVE_VERIFIERS = new ArrayList<>();
 
-    private final ArrayListMultimap<Pair<BlockState, BlockState>, BlockPos> missingBlocksPositions = ArrayListMultimap.create();
-    private final ArrayListMultimap<Pair<BlockState, BlockState>, BlockPos> extraBlocksPositions = ArrayListMultimap.create();
-    private final ArrayListMultimap<Pair<BlockState, BlockState>, BlockPos> wrongBlocksPositions = ArrayListMultimap.create();
-    private final ArrayListMultimap<Pair<BlockState, BlockState>, BlockPos> wrongStatesPositions = ArrayListMultimap.create();
-    private final ArrayListMultimap<Pair<BlockState, BlockState>, BlockPos> diffBlocksPositions = ArrayListMultimap.create();
+    private final HashMultimap<Pair<BlockState, BlockState>, BlockPos> missingBlocksPositions = HashMultimap.create();
+    private final HashMultimap<Pair<BlockState, BlockState>, BlockPos> extraBlocksPositions = HashMultimap.create();
+    private final HashMultimap<Pair<BlockState, BlockState>, BlockPos> wrongBlocksPositions = HashMultimap.create();
+    private final HashMultimap<Pair<BlockState, BlockState>, BlockPos> wrongStatesPositions = HashMultimap.create();
+    private final HashMultimap<Pair<BlockState, BlockState>, BlockPos> diffBlocksPositions = HashMultimap.create();
     private final Object2IntOpenHashMap<BlockState> correctStateCounts = new Object2IntOpenHashMap<>();
     private final Object2ObjectOpenHashMap<BlockPos, BlockMismatch> blockMismatches = new Object2ObjectOpenHashMap<>();
     private final HashSet<Pair<BlockState, BlockState>> ignoredMismatches = new HashSet<>();
@@ -61,7 +62,21 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
     private final Set<MismatchType> selectedCategories = new HashSet<>();
     private final HashMultimap<MismatchType, BlockMismatch> selectedEntries = HashMultimap.create();
     private final Set<ChunkPos> requiredChunks = new HashSet<>();
-    private final Set<BlockPos> recheckQueue = new HashSet<>();
+    private final Set<ChunkPos> recheckChunks = new LinkedHashSet<>();
+    private final Map<ChunkPos, ChunkTally> chunkTallies = new HashMap<>();
+    private ChunkTally currentTally;
+    private ExecutorService scanWorkers;
+    private final Map<ChunkPos, CompletableFuture<ChunkComparison>> scanJobs = new LinkedHashMap<>();
+    private fi.dy.masa.litematica.network.RemoteChunkSession remote;
+
+    private static class ChunkTally
+    {
+        final Object2IntOpenHashMap<BlockState> correct = new Object2IntOpenHashMap<>();
+        final List<BlockPos> mismatches = new ArrayList<>();
+        int schematic;
+        int client;
+        int correctNonAir;
+    }
     private final Minecraft mc = Minecraft.getInstance();
     private ClientLevel worldClient;
     private WorldSchematic worldSchematic;
@@ -86,6 +101,7 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
 
     public static void clearActiveVerifiers()
     {
+        for (SchematicVerifier verifier : List.copyOf(ACTIVE_VERIFIERS)) verifier.reset();
         ACTIVE_VERIFIERS.clear();
     }
 
@@ -280,20 +296,38 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
     @Override
     public boolean shouldRemove()
     {
-        return this.canExecute() == false;
+        return this.canExecute() == false || (this.worldClient != null && this.mc.level != this.worldClient);
     }
 
     @Override
     public boolean execute(ProfilerFiller profiler)
     {
-        this.verifyChunks(profiler);
-        this.checkChangedPositions(profiler);
+        try
+        {
+            this.verifyChunks(profiler);
+            this.checkChangedPositions(profiler);
+        }
+        catch (Exception e)
+        {
+            this.stopVerification();
+            this.finished = false;
+            this.verificationStarted = true;
+            this.recheckChunks.clear();
+            if (this.schematicPlacement != null)
+                this.requiredChunks.addAll(this.schematicPlacement.getTouchedChunks(SubRegionPlacement.RequiredEnabled.PLACEMENT_ENABLED));
+            fi.dy.masa.litematica.Litematica.LOGGER.warn("Verifier scan failed", e);
+            fi.dy.masa.malilib.util.InfoUtils.showGuiOrInGameMessage(MessageType.ERROR,
+                "litematica.message.chunk_provider_error", "Verifier paused: " + e.getMessage());
+            this.notifyListener();
+        }
         return false;
     }
 
     @Override
     public void stop()
     {
+        if (this.remote != null) { this.remote.close(); this.remote = null; }
+        this.stopScanWorkers();
         // Don't call notifyListeners
     }
 
@@ -306,13 +340,16 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
         this.worldSchematic = worldSchematic;
         this.schematicPlacement = schematicPlacement;
         this.ignoreBlockRegistry = new IgnoreBlockRegistry();
+        this.startScanWorkers();
+        if (fi.dy.masa.litematica.network.RemoteChunkSession.available())
+            this.remote = new fi.dy.masa.litematica.network.RemoteChunkSession(false, true);
 
         this.setCompletionListener(completionListener);
         this.requiredChunks.addAll(schematicPlacement.getTouchedChunks(SubRegionPlacement.RequiredEnabled.PLACEMENT_ENABLED));
         this.totalRequiredChunks = this.requiredChunks.size();
         this.verificationStarted = true;
 
-        TaskScheduler.getInstanceClient().scheduleTask(this, 10);
+        TaskScheduler.getInstanceClient().scheduleTask(this, 1);
         InfoHud.getInstance().addInfoHudRenderer(this, true);
         ACTIVE_VERIFIERS.add(this);
 
@@ -326,6 +363,9 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
         if (this.verificationStarted)
         {
             this.verificationActive = true;
+            this.startScanWorkers();
+            if (this.remote == null && fi.dy.masa.litematica.network.RemoteChunkSession.available())
+                this.remote = new fi.dy.masa.litematica.network.RemoteChunkSession(false, true);
             this.updateRequiredChunksStringList();
         }
     }
@@ -333,6 +373,43 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
     public void stopVerification()
     {
         this.verificationActive = false;
+        this.stopScanWorkers();
+        if (this.remote != null) { this.remote.close(); this.remote = null; }
+    }
+
+    private void startScanWorkers()
+    {
+        if (this.scanWorkers == null || this.scanWorkers.isShutdown())
+            this.scanWorkers = Executors.newFixedThreadPool(Configs.Generic.CHUNK_PROVIDER_WORKERS.getIntegerValue(),
+                Thread.ofPlatform().daemon().name("Litematica verifier-", 0).factory());
+    }
+
+    private void stopScanWorkers()
+    {
+        for (var job : this.scanJobs.values()) job.cancel(true);
+        this.scanJobs.clear();
+        if (this.scanWorkers != null) { this.scanWorkers.shutdownNow(); this.scanWorkers = null; }
+    }
+
+    /** Rescan the full placement without clearing selected rows or categories. */
+    public void refreshVerification(ClientLevel client, WorldSchematic schematic, SchematicPlacement placement,
+                                    ICompletionListener listener)
+    {
+        Set<MismatchType> categories = new HashSet<>(this.selectedCategories);
+        HashMultimap<MismatchType, BlockMismatch> entries = HashMultimap.create(this.selectedEntries);
+        this.startVerification(client, schematic, placement, listener);
+        this.selectedCategories.addAll(categories);
+        this.selectedEntries.putAll(entries);
+        this.updateMismatchOverlays();
+    }
+
+    /** Refresh only chunks present in the live client cache. Remote results elsewhere remain intact. */
+    public boolean refreshLoadedChunks()
+    {
+        if (this.worldClient == null || this.worldClient != this.mc.level || this.schematicPlacement == null) return false;
+        for (ChunkPos pos : this.schematicPlacement.getTouchedChunks(SubRegionPlacement.RequiredEnabled.PLACEMENT_ENABLED))
+            if (WorldUtils.isClientChunkLoaded(this.worldClient, pos.x(), pos.z())) this.recheckChunks.add(pos);
+        return true;
     }
 
     public void reset()
@@ -359,7 +436,8 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
         this.schematicBlocks = 0;
         this.clientBlocks = 0;
         this.requiredChunks.clear();
-        this.recheckQueue.clear();
+        this.recheckChunks.clear();
+        this.chunkTallies.clear();
 
         this.missingBlocksPositions.clear();
         this.diffBlocksPositions.clear();
@@ -382,73 +460,141 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
 
     public void markBlockChanged(BlockPos pos)
     {
-        if (this.finished)
-        {
-            BlockMismatch mismatch = this.blockMismatches.get(pos);
-
-            if (mismatch != null)
-            {
-                this.recheckQueue.add(pos.immutable());
-            }
-        }
+        if (this.verificationStarted && !this.verificationActive && !this.finished) return;
+        ChunkPos chunk = ChunkPos.containing(pos);
+        if (this.chunkTallies.containsKey(chunk) || this.scanJobs.containsKey(chunk)) this.recheckChunks.add(chunk);
     }
 
     private void checkChangedPositions(ProfilerFiller profiler)
     {
-        profiler.push("verify_check_pos");
-        if (this.finished && this.recheckQueue.isEmpty() == false)
+        if (this.worldClient == null || this.worldClient != this.mc.level) return;
+        profiler.push("verify_refresh_loaded");
+        try {
+        Iterator<ChunkPos> iterator = this.recheckChunks.iterator();
+        int processed = 0;
+        long start = System.nanoTime();
+        while (iterator.hasNext() && System.nanoTime() - start < Configs.Generic.SCAN_BUDGET_MS.getIntegerValue() * 1_000_000L)
         {
-            Iterator<BlockPos> iter = this.recheckQueue.iterator();
-
-            while (iter.hasNext())
+            ChunkPos pos = iterator.next();
+            if (this.scanJobs.containsKey(pos)) continue;
+            iterator.remove();
+            if (WorldUtils.isClientChunkLoaded(this.worldClient, pos.x(), pos.z()))
             {
-                BlockPos pos = iter.next();
-                @SuppressWarnings("deprecation")
-                boolean isLoadedClient = this.worldClient.hasChunkAt(pos);
-                @SuppressWarnings("deprecation")
-                boolean isLoadedSchematic = this.worldSchematic.hasChunkAt(pos);
-
-                if (isLoadedClient && isLoadedSchematic)
-                {
-                    BlockMismatch mismatch = this.blockMismatches.get(pos);
-
-                    if (mismatch != null)
-                    {
-                        this.blockMismatches.remove(pos);
-
-                        BlockState stateFound = this.worldClient.getBlockState(pos);
-                        MUTABLE_PAIR.setLeft(mismatch.stateExpected);
-                        MUTABLE_PAIR.setRight(mismatch.stateFound);
-
-                        this.getMapForMismatchType(mismatch.mismatchType).remove(MUTABLE_PAIR, pos);
-                        this.checkBlockStates(pos.getX(), pos.getY(), pos.getZ(), mismatch.stateExpected, stateFound);
-
-                        if (stateFound.isAir() == false && mismatch.stateFound.isAir())
-                        {
-                            this.clientBlocks++;
-                        }
-                    }
-                    else
-                    {
-                        BlockState stateExpected = this.worldSchematic.getBlockState(pos);
-                        BlockState stateFound = this.worldClient.getBlockState(pos);
-                        this.checkBlockStates(pos.getX(), pos.getY(), pos.getZ(), stateExpected, stateFound);
-                    }
-
-                    iter.remove();
-                }
-            }
-
-            if (this.recheckQueue.isEmpty())
-            {
-                this.updateMismatchOverlays();
+                this.scanChunk(pos, this.worldClient.getChunk(pos.x(), pos.z()));
+                this.requiredChunks.remove(pos);
+                ++processed;
             }
         }
-
-        profiler.pop();
+        if (processed > 0)
+        {
+            this.updateMismatchOverlays();
+            if (this.recheckChunks.isEmpty()) this.notifyListener();
+        }
+        } finally { profiler.pop(); }
     }
 
-    private ArrayListMultimap<Pair<BlockState, BlockState>, BlockPos> getMapForMismatchType(MismatchType mismatchType)
+    private void removeChunkResults(ChunkPos pos)
+    {
+        ChunkTally previous = this.chunkTallies.remove(pos);
+        if (previous == null) return;
+        this.schematicBlocks -= previous.schematic;
+        this.clientBlocks -= previous.client;
+        this.correctStatesCount -= previous.correctNonAir;
+        for (var entry : previous.correct.object2IntEntrySet())
+        {
+            int value = this.correctStateCounts.getInt(entry.getKey()) - entry.getIntValue();
+            if (value <= 0) this.correctStateCounts.removeInt(entry.getKey());
+            else this.correctStateCounts.put(entry.getKey(), value);
+        }
+        for (BlockPos block : previous.mismatches)
+        {
+            BlockMismatch mismatch = this.blockMismatches.remove(block);
+            if (mismatch != null)
+                this.getMapForMismatchType(mismatch.mismatchType).remove(Pair.of(mismatch.stateExpected, mismatch.stateFound), block);
+        }
+    }
+
+    private java.util.function.Supplier<ChunkComparison> snapshotComparison(ChunkPos pos, ChunkAccess actual)
+    {
+        Map<String, IntBoundingBox> enabledBoxes = this.schematicPlacement.getBoxesWithinChunk(pos.x(), pos.z());
+        if (enabledBoxes.isEmpty())
+            return () -> new ChunkComparison(Map.of(), Map.of(), List.of(), 0, 0, 0);
+        var blockChunk = new fi.dy.masa.litematica.world.ChunkSchematic(this.worldSchematic, pos)
+        {
+            @Override
+            public BlockState setBlockState(BlockPos bp, BlockState state, int flags)
+            {
+                int section = this.getSectionIndex(bp.getY());
+                if (section < 0 || section >= this.getSections().length) return null;
+                return this.getSections()[section].setBlockState(bp.getX() & 15, bp.getY() & 15, bp.getZ() & 15, state);
+            }
+        };
+        var expected = new fi.dy.masa.litematica.world.ProtoChunkSchematic(blockChunk);
+        for (String name : enabledBoxes.keySet())
+        {
+            var sub = this.schematicPlacement.getRelativeSubRegionPlacement(name);
+            var container = this.schematicPlacement.getSchematic().getSubRegionContainer(name);
+            if (sub == null || container == null || WorldPlacingUtils.placeBlocksToProtoChunk(expected, pos, name,
+                container, Map.of(), this.schematicPlacement.getOrigin(), this.schematicPlacement, sub) == null)
+                throw new IllegalStateException("Cannot rebuild region '" + name + "' in chunk " + pos + "; re-enable or reload the placement and refresh");
+        }
+        LevelChunkSection[] found = Arrays.stream(actual.getSections()).map(LevelChunkSection::copy).toArray(LevelChunkSection[]::new);
+        LevelChunkSection[] want = expected.getWrapped().getSections();
+        List<IntBoundingBox> boxes = new ArrayList<>();
+        LayerRange range = DataManager.getRenderLayerRange();
+        boolean ranged = this.schematicPlacement.getSchematicVerifierType() == BlockInfoListType.RENDER_LAYERS;
+        for (IntBoundingBox box : enabledBoxes.values())
+        {
+            int x1 = box.minX(), y1 = box.minY(), z1 = box.minZ();
+            int x2 = box.maxX(), y2 = box.maxY(), z2 = box.maxZ();
+            if (ranged) switch (range.getAxis())
+            {
+                case X -> { x1 = Math.max(x1, range.getMinLayerBoundary()); x2 = Math.min(x2, range.getMaxLayerBoundary()); }
+                case Y -> { y1 = Math.max(y1, range.getMinLayerBoundary()); y2 = Math.min(y2, range.getMaxLayerBoundary()); }
+                case Z -> { z1 = Math.max(z1, range.getMinLayerBoundary()); z2 = Math.min(z2, range.getMaxLayerBoundary()); }
+            }
+            if (x1 <= x2 && y1 <= y2 && z1 <= z2) boxes.add(new IntBoundingBox(x1, y1, z1, x2, y2, z2));
+        }
+        int minY = this.worldClient.getMinY(), maxY = this.worldClient.getMaxY();
+        expected.clear();
+        return () -> ChunkComparison.compare(found, want, boxes, minY, maxY);
+    }
+
+    private void applyComparison(ChunkPos pos, ChunkComparison result)
+    {
+        this.removeChunkResults(pos);
+        this.currentTally = new ChunkTally();
+        this.currentTally.schematic = result.schematicBlocks();
+        this.currentTally.client = result.clientBlocks();
+        this.currentTally.correctNonAir = result.correctNonAir();
+        this.schematicBlocks += result.schematicBlocks();
+        this.clientBlocks += result.clientBlocks();
+        this.correctStatesCount += result.correctNonAir();
+        for (var entry : result.correct().entrySet())
+        {
+            this.currentTally.correct.put(entry.getKey(), entry.getValue().intValue());
+            this.correctStateCounts.addTo(entry.getKey(), entry.getValue());
+            ItemUtils.setItemForBlock(this.worldClient, result.samples().get(entry.getKey()), entry.getKey());
+        }
+        // Register the tally first: if a later block throws, the partial results stay removable on the next rescan.
+        this.chunkTallies.put(pos, this.currentTally);
+        try
+        {
+            for (var difference : result.differences())
+            {
+                BlockPos bp = difference.pos();
+                this.checkBlockStates(bp.getX(), bp.getY(), bp.getZ(), difference.expected(), difference.found());
+            }
+        }
+        finally { this.currentTally = null; }
+    }
+
+    private void scanChunk(ChunkPos pos, ChunkAccess actual)
+    {
+        this.applyComparison(pos, this.snapshotComparison(pos, actual).get());
+    }
+
+    private HashMultimap<Pair<BlockState, BlockState>, BlockPos> getMapForMismatchType(MismatchType mismatchType)
     {
         return switch (mismatchType)
         {
@@ -464,66 +610,48 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
     private boolean verifyChunks(ProfilerFiller profiler)
     {
         profiler.push("verify_chunks");
+        try {
+        long start = System.nanoTime();
+        long budget = Configs.Generic.SCAN_BUDGET_MS.getIntegerValue() * 1_000_000L;
+        if (this.remote != null && this.remote.failed()) this.stopVerification();
         if (this.verificationActive)
         {
-            Iterator<ChunkPos> iter = this.requiredChunks.iterator();
-            boolean checkedSome = false;
-
-            while (iter.hasNext())
+            boolean checked = false;
+            for (var entry : List.copyOf(this.scanJobs.entrySet()))
             {
-                if ((System.nanoTime() - DataManager.getClientTickStartTime()) >= 50000000L)
+                if (!entry.getValue().isDone()) continue;
+                this.applyComparison(entry.getKey(), entry.getValue().join());
+                this.scanJobs.remove(entry.getKey());
+                this.requiredChunks.remove(entry.getKey()); checked = true;
+                if (System.nanoTime() - start > budget) break;
+            }
+            if (this.remote != null) this.remote.prefetch(this.requiredChunks, this.scanJobs.keySet());
+            for (ChunkPos pos : this.requiredChunks)
+            {
+                if (this.scanJobs.size() >= Configs.Generic.CHUNK_PROVIDER_WORKERS.getIntegerValue() * 2 ||
+                    System.nanoTime() - start > budget) break;
+                if (this.scanJobs.containsKey(pos)) continue;
+                ChunkAccess actual = null;
+                if (WorldUtils.isClientChunkLoaded(this.worldClient, pos.x(), pos.z()))
+                    actual = this.worldClient.getChunk(pos.x(), pos.z());
+                else if (this.remote != null && this.remote.ensure(pos, 0)) actual = this.remote.snapshot(pos).chunk();
+                if (actual != null)
                 {
-                    break;
-                }
-
-                ChunkPos pos = iter.next();
-                int count = 0;
-
-                for (int cx = pos.x() - 1; cx <= pos.x() + 1; ++cx)
-                {
-                    for (int cz = pos.z() - 1; cz <= pos.z() + 1; ++cz)
-                    {
-                        if (WorldUtils.isClientChunkLoaded(this.worldClient, cx, cz))
-                        {
-                            ++count;
-                        }
-                    }
-                }
-
-                // Require the surrounding chunks in the client world to be loaded as well
-                if (count == 9 && this.worldSchematic.getChunkSource().hasChunk(pos.x(), pos.z()))
-                {
-                    ChunkAccess chunkClient = this.worldClient.getChunk(pos.x(), pos.z());
-                    ChunkAccess chunkSchematic = this.worldSchematic.getChunk(pos.x(), pos.z());
-                    Map<String, IntBoundingBox> boxes = this.schematicPlacement.getBoxesWithinChunk(pos.x(), pos.z());
-
-                    for (IntBoundingBox box : boxes.values())
-                    {
-                        this.verifyChunk(chunkClient, chunkSchematic, box);
-                    }
-
-                    iter.remove();
-                    checkedSome = true;
+                    var compare = this.snapshotComparison(pos, actual);
+                    this.scanJobs.put(pos, CompletableFuture.supplyAsync(compare, this.scanWorkers));
+                    if (this.remote != null) this.remote.release(pos);
                 }
             }
-
-            if (checkedSome)
+            if (checked) { this.updateRequiredChunksStringList(); this.updateMismatchOverlays(); }
+            if (this.requiredChunks.isEmpty() && this.scanJobs.isEmpty())
             {
-                this.updateRequiredChunksStringList();
-            }
-
-            if (this.requiredChunks.isEmpty())
-            {
-                this.verificationActive = false;
-                this.verificationStarted = false;
-                this.finished = true;
-
-                this.notifyListener();
+                this.verificationActive = false; this.verificationStarted = false; this.finished = true;
+                if (this.remote != null) { this.remote.close(); this.remote = null; }
+                this.stopScanWorkers(); this.updateMismatchOverlays(); this.notifyListener();
             }
         }
-
-        profiler.pop();
-        return this.verificationActive == false; // finished or stopped
+        return !this.verificationActive;
+        } finally { profiler.pop(); }
     }
 
     public void ignoreStateMismatch(BlockMismatch mismatch)
@@ -610,7 +738,7 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
         return list;
     }
 
-    private void addCountFor(MismatchType mismatchType, ArrayListMultimap<Pair<BlockState, BlockState>, BlockPos> map, List<BlockMismatch> list)
+    private void addCountFor(MismatchType mismatchType, HashMultimap<Pair<BlockState, BlockState>, BlockPos> map, List<BlockMismatch> list)
     {
         for (Pair<BlockState, BlockState> pair : map.keySet())
         {
@@ -655,47 +783,6 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
         return list;
     }
 
-    private boolean verifyChunk(ChunkAccess chunkClient, ChunkAccess chunkSchematic, IntBoundingBox box)
-    {
-        LayerRange range = DataManager.getRenderLayerRange();
-        Direction.Axis axis = range.getAxis();
-        boolean ranged = this.schematicPlacement.getSchematicVerifierType() == BlockInfoListType.RENDER_LAYERS;
-
-        final int startX = ranged && axis == Direction.Axis.X ? Math.max(box.minX(), range.getMinLayerBoundary()) : box.minX();
-        final int startY = ranged && axis == Direction.Axis.Y ? Math.max(box.minY(), range.getMinLayerBoundary()) : box.minY();
-        final int startZ = ranged && axis == Direction.Axis.Z ? Math.max(box.minZ(), range.getMinLayerBoundary()) : box.minZ();
-        final int endX = ranged && axis == Direction.Axis.X ? Math.min(box.maxX(), range.getMaxLayerBoundary()) : box.maxX();
-        final int endY = ranged && axis == Direction.Axis.Y ? Math.min(box.maxY(), range.getMaxLayerBoundary()) : box.maxY();
-        final int endZ = ranged && axis == Direction.Axis.Z ? Math.min(box.maxZ(), range.getMaxLayerBoundary()) : box.maxZ();
-
-        for (int y = startY; y <= endY; ++y)
-        {
-            for (int z = startZ; z <= endZ; ++z)
-            {
-                for (int x = startX; x <= endX; ++x)
-                {
-                    MUTABLE_POS.set(x, y, z);
-                    BlockState stateClient = chunkClient.getBlockState(MUTABLE_POS);
-                    BlockState stateSchematic = chunkSchematic.getBlockState(MUTABLE_POS);
-
-                    this.checkBlockStates(x, y, z, stateSchematic, stateClient);
-
-                    if (stateSchematic.isAir() == false)
-                    {
-                        this.schematicBlocks++;
-                    }
-
-                    if (stateClient.isAir() == false)
-                    {
-                        this.clientBlocks++;
-                    }
-                }
-            }
-        }
-
-        return true;
-    }
-
     private void checkBlockStates(int x, int y, int z, BlockState stateSchematic, BlockState stateClient)
     {
         BlockPos pos = new BlockPos(x, y, z);
@@ -707,10 +794,12 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
             {
                 ItemUtils.setItemForBlock(this.worldClient, pos, stateClient);
                 this.correctStateCounts.addTo(stateClient, 1);
+                this.currentTally.correct.addTo(stateClient, 1);
 
                 if (stateSchematic.isAir() == false)
                 {
                     ++this.correctStatesCount;
+                    ++this.currentTally.correctNonAir;
                 }
                 return;
             }
@@ -771,6 +860,7 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
                 if (mismatch != null)
                 {
                     this.blockMismatches.put(pos, mismatch);
+                    this.currentTally.mismatches.add(pos);
 
                     ItemUtils.setItemForBlock(this.worldClient, pos, stateClient);
                     ItemUtils.setItemForBlock(this.worldSchematic, pos, stateSchematic);
@@ -781,10 +871,12 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
         {
             ItemUtils.setItemForBlock(this.worldClient, pos, stateClient);
             this.correctStateCounts.addTo(stateClient, 1);
+            this.currentTally.correct.addTo(stateClient, 1);
 
             if (stateSchematic.isAir() == false)
             {
                 ++this.correctStatesCount;
+                ++this.currentTally.correctNonAir;
             }
         }
     }
@@ -801,7 +893,11 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
             this.combineClosestPositions(centerPos, maxEntries);
 
             // Only one category selected, show the title
-            if (this.selectedCategories.size() == 1 && this.selectedEntries.size() == 0)
+            if (this.verificationActive && this.selectedCategories.isEmpty() && this.selectedEntries.isEmpty())
+            {
+                this.updateRequiredChunksStringList();
+            }
+            else if (this.selectedCategories.size() == 1 && this.selectedEntries.size() == 0)
             {
                 MismatchType type = this.mismatchPositionsForRender.size() > 0 ? this.mismatchPositionsForRender.get(0).type : null;
                 this.updateMismatchPositionStringList(type, this.mismatchPositionsForRender);
@@ -826,7 +922,7 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
     }
 
     private void addAndSortPositions(MismatchType type,
-            ArrayListMultimap<Pair<BlockState, BlockState>, BlockPos> sourceMap,
+            HashMultimap<Pair<BlockState, BlockState>, BlockPos> sourceMap,
             List<BlockPos> listOut, int maxEntries)
     {
         listOut.clear();

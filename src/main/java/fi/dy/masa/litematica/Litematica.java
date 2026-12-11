@@ -17,6 +17,7 @@ public class Litematica implements ModInitializer
     @Override
     public void onInitialize()
     {
+        fi.dy.masa.litematica.network.RemoteChunkSession.initialize();
         IrisCompat.register();
         VoxyCompat.register();
         InitializationHandler.getInstance().registerInitializationHandler(new InitHandler());

@@ -1,0 +1,29 @@
+plugins { id 'net.fabricmc.fabric-loom' }
+version = '1.0.0'
+group = 'be.tuur.litematica'
+repositories {
+    maven { url = 'https://masa.dy.fi/maven/sakura-ryoko' }
+    maven { url = 'https://maven.fallenbreath.me/releases' }
+}
+dependencies {
+    minecraft "com.mojang:minecraft:${rootProject.minecraft_version}"
+    implementation "net.fabricmc:fabric-loader:${rootProject.fabric_loader_version}"
+    implementation "net.fabricmc.fabric-api:fabric-api:${rootProject.fabric_api_version}"
+    implementation "fi.dy.masa.malilib:malilib-fabric-${rootProject.minecraft_version_out}:${rootProject.malilib_version}"
+    implementation project(':')
+    implementation project(':chunk-provider-server')
+}
+java {
+    sourceCompatibility = JavaVersion.VERSION_25
+    targetCompatibility = JavaVersion.VERSION_25
+}
+loom {
+    runs {
+        server { runDir 'run-server'; programArgs 'nogui' }
+        client {
+            runDir 'run-client'
+            programArgs '--quickPlayMultiplayer', 'localhost:25575', '--username', 'ChunkTester', '--width', '854', '--height', '480'
+            vmArgs '-Xmx2G', '-Dfabric.debug.disableModIds=litematica_chunk_provider'
+        }
+    }
+}

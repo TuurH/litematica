@@ -1212,5 +1212,17 @@
     "litematica.tool_mode.name.replace_block": "Replace block",
     "litematica.tool_mode.name.schematic_placement": "Schematic Placement",
     "litematica.warning.area_editor.area_rendering_disabled": "Note: The Area Selection boxes rendering is currently disabled\nSee Visuals -> %s, or Hotkeys -> %s ['%s']",
-    "modmenu.descriptionTranslation.litematica": "A modern schematic mod for LiteLoader, Rift, Fabric etc."
+    "modmenu.descriptionTranslation.litematica": "A modern schematic mod for LiteLoader, Rift, Fabric etc.",
+  "litematica.config.hotkeys.name.refreshVerifierLoadedChunks": "Geladen chunks van verifier vernieuwen",
+  "litematica.config.hotkeys.comment.refreshVerifierLoadedChunks": "Controleer geladen chunks opnieuw; geselecteerde bloktypen en categorieën blijven behouden. Standaard: Ctrl+Alt+V.",
+  "litematica.gui.button.schematic_verifier.refresh_all": "Alles vernieuwen (selecties behouden)",
+  "litematica.gui.button.schematic_verifier.refresh_loaded": "Geladen chunks vernieuwen",
+  "litematica.message.verifier_start_before_refresh": "Selecteer een plaatsing en start de verifier voordat je geladen chunks vernieuwt.",
+  "litematica.message.chunk_provider_error": "Chunkprovider: %s",
+  "litematica.config.generic.name.chunkProviderRequestWindow": "Gelijktijdige chunkaanvragen",
+  "litematica.config.generic.comment.chunkProviderRequestWindow": "Maximum aantal gelijktijdige chunkaanvragen. De server kan dit beperken. Start daarna een nieuwe scan.",
+  "litematica.config.generic.name.chunkProviderWorkers": "Threads voor chunkprovider en verifier",
+  "litematica.config.generic.comment.chunkProviderWorkers": "Werkthreads voor blokvergelijkingen en decompressie. Start na wijzigen een nieuwe scan.",
+  "litematica.config.generic.name.schematicScanBudgetMs": "Tijdsbudget voor scans (ms)",
+  "litematica.config.generic.comment.schematicScanBudgetMs": "Tijdsbudget per tick per scan-/decodeerstap. Een hoger budget kan de FPS verlagen."
 }

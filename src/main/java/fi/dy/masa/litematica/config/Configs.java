@@ -72,6 +72,9 @@ public class Configs implements IConfigHandler
         public static final ConfigBoolean       COMMAND_USE_STRICT          = new ConfigBoolean("commandUseStrict", true).apply(GENERIC_KEY);
         public static final ConfigBoolean       DEBUG_HUD_PM_THREADS        = new ConfigBoolean("debugHudPMThreads", false).apply(GENERIC_KEY);
         public static final ConfigBoolean       DEBUG_HUD_WORLD             = new ConfigBoolean("debugHudWorld", true).apply(GENERIC_KEY);
+        public static final ConfigInteger       CHUNK_PROVIDER_WINDOW = new ConfigInteger("chunkProviderRequestWindow", 32, 1, 128).apply(GENERIC_KEY);
+        public static final ConfigInteger       CHUNK_PROVIDER_WORKERS = new ConfigInteger("chunkProviderWorkers", 20, 1, 32).apply(GENERIC_KEY);
+        public static final ConfigInteger       SCAN_BUDGET_MS = new ConfigInteger("schematicScanBudgetMs", 8, 1, 45).apply(GENERIC_KEY);
         public static final ConfigBoolean       DEBUG_LOGGING               = new ConfigBoolean("debugLogging", false).apply(GENERIC_KEY);
         public static final ConfigBoolean       DEDUPLICATE_SCHEMATIC_ENTITIES= new ConfigBoolean("deduplicateSchematicEntities", false).apply(GENERIC_KEY);
         public static final ConfigOptionList    DATAFIXER_MODE              = new ConfigOptionList("datafixerMode", DataFixerMode.ALWAYS).apply(GENERIC_KEY);
@@ -155,6 +158,9 @@ public class Configs implements IConfigHandler
                 DEBUG_HUD_WORLD,
                 DEBUG_HUD_PM_THREADS,
                 DEBUG_LOGGING,
+                CHUNK_PROVIDER_WINDOW,
+                CHUNK_PROVIDER_WORKERS,
+                SCAN_BUDGET_MS,
 				DISPLAY_FILE_OPS_FEEDBACK,
                 DATAFIXER_MODE,
                 DATAFIXER_DEFAULT_SCHEMA,

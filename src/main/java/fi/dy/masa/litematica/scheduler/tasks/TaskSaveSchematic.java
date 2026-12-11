@@ -23,6 +23,7 @@ import fi.dy.masa.litematica.util.PositionUtils;
 
 public class TaskSaveSchematic extends TaskProcessChunkBase
 {
+    private final fi.dy.masa.litematica.network.RemoteChunkSession remote;
     private final LitematicaSchematic schematic;
     private final BlockPos origin;
     private final ImmutableMap<@NotNull String, @NotNull Box> subRegions;
@@ -50,8 +51,30 @@ public class TaskSaveSchematic extends TaskProcessChunkBase
         this.info = info;
         this.overrideFile = overrideFile;
         this.fromSchematicWorld = info.fromSchematicWorld();
+        this.remote = !this.fromSchematicWorld && this.isClientWorld &&
+            fi.dy.masa.litematica.network.RemoteChunkSession.available()
+            ? new fi.dy.masa.litematica.network.RemoteChunkSession(!info.ignoreEntities()) : null;
 
         this.addPerChunkBoxes(area.getAllSubRegionBoxes());
+    }
+
+    @Override
+    public boolean execute(net.minecraft.util.profiling.ProfilerFiller profiler)
+    {
+        if (this.remote != null && !this.info.visibleOnly()) this.remote.prefetch(this.pendingChunks);
+        return super.execute(profiler);
+    }
+
+    @Override
+    public void createTimer(int interval)
+    {
+        super.createTimer(this.remote != null ? 1 : interval);
+    }
+
+    @Override
+    public boolean canExecute()
+    {
+        return super.canExecute() && (this.remote == null || !this.remote.failed());
     }
 
     @Override
@@ -60,6 +83,11 @@ public class TaskSaveSchematic extends TaskProcessChunkBase
         if (this.fromSchematicWorld)
         {
             return this.schematicWorld != null && this.schematicWorld.getChunkSource().hasChunk(pos.x(), pos.z());
+        }
+
+        if (this.remote != null)
+        {
+            return this.remote.ensure(pos, this.info.visibleOnly() ? 1 : 0);
         }
 
         // Request entity data from Servux, if the ClientWorld matches, and treat it as not yet loaded
@@ -111,7 +139,7 @@ public class TaskSaveSchematic extends TaskProcessChunkBase
     @Override
     protected boolean processChunk(ChunkPos pos)
     {
-        Level world = this.fromSchematicWorld ? this.schematicWorld : this.world;
+        Level world = this.remote != null ? this.remote.world() : (this.fromSchematicWorld ? this.schematicWorld : this.world);
         ImmutableMap<@NotNull String, @NotNull IntBoundingBox> volumes = PositionUtils.getBoxesWithinChunk(pos.x(), pos.z(), this.subRegions);
         this.schematic.takeBlocksFromWorldWithinChunk(world, volumes, this.subRegions, this.info);
 
@@ -120,7 +148,21 @@ public class TaskSaveSchematic extends TaskProcessChunkBase
             this.schematic.takeEntitiesFromWorldWithinChunk(world, pos.x(), pos.z(), volumes, this.subRegions, this.existingEntities, this.origin);
         }
 
-        if ((EntityDataManager.getInstance().hasServuxServer() ||
+        if (this.remote != null)
+        {
+            var snapshot = this.remote.snapshot(pos);
+            for (var entry : volumes.entrySet())
+            {
+                Box box = this.subRegions.get(entry.getKey());
+                BlockPos min = PositionUtils.getMinCorner(box.getPos1(), box.getPos2());
+                copyRemoteTicks(snapshot.blocks(), this.schematic.getScheduledBlockTicksForRegion(entry.getKey()), entry.getValue(), min);
+                copyRemoteTicks(snapshot.fluids(), this.schematic.getScheduledFluidTicksForRegion(entry.getKey()), entry.getValue(), min);
+            }
+            // Visible-only capture retains a bounded halo for adjacent-block checks.
+            if (!this.info.visibleOnly()) this.remote.release(pos);
+        }
+
+        if (this.remote == null && (EntityDataManager.getInstance().hasServuxServer() ||
             EntityDataManager.getInstance().getIfReceivedBackupPackets()) &&
             EntityDataManager.getInstance().hasCompletedChunk(pos) &&
             Objects.equals(EntityDataManager.getInstance().getBestWorld(), this.clientWorld))
@@ -132,9 +174,25 @@ public class TaskSaveSchematic extends TaskProcessChunkBase
         return true;
     }
 
+    private static <T> void copyRemoteTicks(java.util.List<net.minecraft.world.ticks.SavedTick<T>> ticks,
+            java.util.Map<BlockPos, net.minecraft.world.ticks.ScheduledTick<T>> target, IntBoundingBox box, BlockPos origin)
+    {
+        for (var tick : ticks)
+        {
+            BlockPos p = tick.pos();
+            if (p.getX() >= box.minX() && p.getX() <= box.maxX() && p.getY() >= box.minY() &&
+                p.getY() <= box.maxY() && p.getZ() >= box.minZ() && p.getZ() <= box.maxZ())
+            {
+                BlockPos relative = p.subtract(origin);
+                target.put(relative, new net.minecraft.world.ticks.ScheduledTick<>(tick.type(), relative, tick.delay(), tick.priority(), 0));
+            }
+        }
+    }
+
     @Override
     protected void onStop()
     {
+        if (this.remote != null) this.remote.close();
         if (this.finished)
         {
             long time = System.currentTimeMillis();

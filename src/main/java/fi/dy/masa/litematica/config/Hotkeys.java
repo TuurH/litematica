@@ -35,6 +35,7 @@ public class Hotkeys
     public static final ConfigHotkey OPEN_GUI_SCHEMATIC_PLACEMENTS      = new ConfigHotkey("openGuiSchematicPlacements",        "M,P").apply(HOTKEYS_KEY);
     public static final ConfigHotkey OPEN_GUI_SCHEMATIC_PROJECTS        = new ConfigHotkey("openGuiSchematicProjects",          "").apply(HOTKEYS_KEY);
     public static final ConfigHotkey OPEN_GUI_SCHEMATIC_VERIFIER        = new ConfigHotkey("openGuiSchematicVerifier",          "M,V").apply(HOTKEYS_KEY);
+    public static final ConfigHotkey REFRESH_VERIFIER_LOADED_CHUNKS     = new ConfigHotkey("refreshVerifierLoadedChunks", "LEFT_CONTROL,LEFT_ALT,V").apply(HOTKEYS_KEY);
     public static final ConfigHotkey OPEN_GUI_SELECTION_MANAGER         = new ConfigHotkey("openGuiSelectionManager",           "M,S").apply(HOTKEYS_KEY);
     public static final ConfigHotkey OPEN_GUI_SETTINGS                  = new ConfigHotkey("openGuiSettings",                   "M,C").apply(HOTKEYS_KEY);
     public static final ConfigHotkey OPERATION_MODE_CHANGE_MODIFIER     = new ConfigHotkey("operationModeChangeModifier",       "LEFT_CONTROL", KeybindSettings.MODIFIER_INGAME).apply(HOTKEYS_KEY);
@@ -115,6 +116,7 @@ public class Hotkeys
             OPEN_GUI_SCHEMATIC_PLACEMENTS,
             OPEN_GUI_SCHEMATIC_PROJECTS,
             OPEN_GUI_SCHEMATIC_VERIFIER,
+            REFRESH_VERIFIER_LOADED_CHUNKS,
             OPEN_GUI_SELECTION_MANAGER,
             OPEN_GUI_SETTINGS,
             OPERATION_MODE_CHANGE_MODIFIER,

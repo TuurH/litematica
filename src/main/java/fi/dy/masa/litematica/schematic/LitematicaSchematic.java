@@ -884,7 +884,8 @@ public class LitematicaSchematic
 				{
 					CompoundData tag = new CompoundData();
 
-					if (EntityDataManager.getInstance().hasServuxServer() || EntityDataManager.getInstance().hasBackupStatus())
+					if (!fi.dy.masa.litematica.network.RemoteChunkSession.isSnapshotWorld(world) &&
+                        (EntityDataManager.getInstance().hasServuxServer() || EntityDataManager.getInstance().hasBackupStatus()))
 					{
 						CompoundData serverTags = EntityDataManager.getInstance().getFromEntityCacheData(entity.getId());
 
@@ -1288,7 +1289,8 @@ public class LitematicaSchematic
 						{
 							BlockEntity te = world.getBlockEntity(posMutable);
 
-							if (EntityDataManager.getInstance().hasServuxServer())
+							if (EntityDataManager.getInstance().hasServuxServer() &&
+                                !fi.dy.masa.litematica.network.RemoteChunkSession.isSnapshotWorld(world))
 							{
 								CompoundData tag = EntityDataManager.getInstance().getFromBlockEntityCacheData(posMutable.immutable());
 

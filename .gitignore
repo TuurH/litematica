@@ -10,3 +10,5 @@ build.number
 .idea/
 run/
 libs/
+integration-tests/run-client/
+integration-tests/run-server/

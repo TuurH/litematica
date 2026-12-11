@@ -40,7 +40,7 @@ public class GuiSchematicVerifier   extends GuiListBase<BlockMismatchEntry, Widg
 
     public GuiSchematicVerifier(SchematicPlacement placement)
     {
-        super(10, 60);
+        super(10, 82);
 
         this.title = StringUtils.translate("litematica.gui.title.schematic_verifier", placement.getName());
         this.placement = placement;
@@ -64,7 +64,7 @@ public class GuiSchematicVerifier   extends GuiListBase<BlockMismatchEntry, Widg
     @Override
     protected int getBrowserHeight()
     {
-        return this.getScreenHeight() - 94;
+        return this.getScreenHeight() - 116;
     }
 
     @Override
@@ -98,6 +98,11 @@ public class GuiSchematicVerifier   extends GuiListBase<BlockMismatchEntry, Widg
         {
             x += this.createButton(x, y, -1, ButtonListener.Type.SET_RESULT_MODE_DIFF_BLOCKS) + 4;
         }
+
+        x = 12;
+        y = 64;
+        x += this.createButton(x, y, -1, ButtonListener.Type.REFRESH_ALL) + 4;
+        this.createButton(x, y, -1, ButtonListener.Type.REFRESH_LOADED);
 
         y = this.getScreenHeight() - 36;
 
@@ -202,6 +207,13 @@ public class GuiSchematicVerifier   extends GuiListBase<BlockMismatchEntry, Widg
                 enabled = this.verifier.isActive();
                 break;
 
+            case REFRESH_ALL:
+                label = StringUtils.translate("litematica.gui.button.schematic_verifier.refresh_all");
+                break;
+            case REFRESH_LOADED:
+                label = StringUtils.translate("litematica.gui.button.schematic_verifier.refresh_loaded");
+                enabled = this.verifier.isActive() || this.verifier.isPaused() || this.verifier.isFinished();
+                break;
             case RESET_VERIFIER:
             {
                 label = StringUtils.translate("litematica.gui.button.schematic_verifier.reset_verifier");
@@ -268,6 +280,12 @@ public class GuiSchematicVerifier   extends GuiListBase<BlockMismatchEntry, Widg
             WidgetSchematicVerificationResult.setMaxNameLengths(verifier.getMismatchOverviewCombined());
             this.initGui();
         }
+    }
+
+    @Override
+    public void onTaskAborted()
+    {
+        this.onTaskCompleted();
     }
 
     @Override
@@ -473,6 +491,15 @@ public class GuiSchematicVerifier   extends GuiListBase<BlockMismatchEntry, Widg
                     this.parent.verifier.stopVerification();
                     break;
 
+                case REFRESH_ALL:
+                    WorldSchematic refreshWorld = SchematicWorldHandler.getSchematicWorld();
+                    if (refreshWorld != null)
+                        this.parent.verifier.refreshVerification(this.parent.mc.level, refreshWorld, this.parent.placement, this.parent);
+                    verifierLast = null;
+                    break;
+                case REFRESH_LOADED:
+                    this.parent.verifier.refreshLoadedChunks();
+                    break;
                 case RESET_VERIFIER:
                     this.parent.verifier.reset();
                     break;
@@ -519,6 +546,8 @@ public class GuiSchematicVerifier   extends GuiListBase<BlockMismatchEntry, Widg
             START,
             STOP,
             RESET_VERIFIER,
+            REFRESH_ALL,
+            REFRESH_LOADED,
             SET_LIST_TYPE,
             RESET_IGNORED,
             TOGGLE_INFO_HUD;
