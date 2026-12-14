@@ -469,9 +469,6 @@ public class WorldRendererSchematic implements IWorldSchematicRenderer
 
         profiler.popPush("culling");
         BlockPos viewPos = BlockPos.containing(cameraX, cameraY + (double) entity.getEyeHeight(), cameraZ);
-        final int centerChunkX = (viewPos.getX() >> 4);
-        final int centerChunkZ = (viewPos.getZ() >> 4);
-        final int renderDistance = loadAll ? maxRange : this.mc.options.renderDistance().get() + 2;
         ChunkPos viewChunk = ChunkPos.containing(viewPos);
 
         this.needsUpdate = this.needsUpdate || !this.chunksToUpdate.isEmpty() ||
@@ -494,29 +491,20 @@ public class WorldRendererSchematic implements IWorldSchematicRenderer
             this.renderInfos.clear();
 
             profiler.push("update_sort");
-            List<ChunkPos> positions = DataManager.getSchematicPlacementManager().getAndUpdateVisibleChunks(viewChunk);
-            //if (GuiBase.isCtrlDown()) System.out.printf("sorted positions: %d\n", positions.size());
-//            Litematica.LOGGER.warn("setupTerrain(): positions: {}", positions.size());
+            List<ChunkPos> positions = DataManager.getSchematicPlacementManager().getAndUpdateVisibleChunks(viewChunk, maxRange);
 
             profiler.popPush("update_iteration");
-            int count = 0;
 
             for (ChunkPos chunkPos : positions)
             {
                 int cx = chunkPos.x();
                 int cz = chunkPos.z();
-//                LOGGER.warn("[WorldRenderer] setupTerrain() position[{}], chunkPos: {} // isLoaded: [{}]", count, chunkPos.toString(), this.world.getChunkSource().hasChunk(chunkPos.x(), chunkPos.z()));
-                // Only render sub-chunks that are within the client's render distance, and that
-                // have been already properly loaded on the client
-                if (Math.abs(cx - centerChunkX) <= renderDistance &&
-                    Math.abs(cz - centerChunkZ) <= renderDistance &&
-                    this.world.getChunkSource().hasChunk(cx, cz))
+                if (this.world.getChunkSource().hasChunk(cx, cz))
                 {
                     ChunkRendererSchematicVbo chunkRenderer = this.chunkRendererDispatcher.getChunkRenderer(cx, cz);
 
                     if (chunkRenderer != null && frustum.isVisible(chunkRenderer.getBoundingBox()))
                     {
-                        //if (GuiBase.isCtrlDown()) System.out.printf("add @ %s\n", subChunk);
                         if (chunkRenderer.needsUpdate() && chunkPos.equals(viewChunk))
                         {
                             chunkRenderer.setNeedsUpdate(true);
@@ -525,8 +513,6 @@ public class WorldRendererSchematic implements IWorldSchematicRenderer
                         this.renderInfos.add(chunkRenderer);
                     }
                 }
-
-                count++;
             }
 
             profiler.pop(); // fetch (update_sort)

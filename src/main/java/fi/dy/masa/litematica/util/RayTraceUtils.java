@@ -43,7 +43,8 @@ import fi.dy.masa.litematica.world.SchematicWorldHandler;
 
 public class RayTraceUtils
 {
-    private static final net.minecraft.world.phys.AABB FULL_BLOCK_BOUNDS = new net.minecraft.world.phys.AABB(0, 0, 0, 1, 1, 1);
+    private static final List<net.minecraft.world.phys.AABB> FULL_BLOCK_BOUNDS =
+            List.of(new net.minecraft.world.phys.AABB(0, 0, 0, 1, 1, 1));
 
     private static RayTraceWrapper closestBox;
     private static RayTraceWrapper closestCorner;
@@ -304,24 +305,35 @@ public class RayTraceUtils
         Vec3 rangedLookRot = entity.getViewVector(1f).scale(range);
         Vec3 lookEndPos = eyesPos.add(rangedLookRot);
 
-        double closest = -1D;
+        // A marker can hit only if its block intersects the ray segment's bounding box.
+        // Leave room for the tolerance in AABB.clip at block faces.
+        double minX = Math.min(eyesPos.x, lookEndPos.x) - 1.0 - 1.0e-7;
+        double minY = Math.min(eyesPos.y, lookEndPos.y) - 1.0 - 1.0e-7;
+        double minZ = Math.min(eyesPos.z, lookEndPos.z) - 1.0 - 1.0e-7;
+        double maxX = Math.max(eyesPos.x, lookEndPos.x) + 1.0e-7;
+        double maxY = Math.max(eyesPos.y, lookEndPos.y) + 1.0e-7;
+        double maxZ = Math.max(eyesPos.z, lookEndPos.z) + 1.0e-7;
+        double closest = Double.POSITIVE_INFINITY;
         BlockHitResult trace = null;
 
         for (BlockPos pos : posList)
         {
-            if (pos != null)
+            if (pos == null ||
+                pos.getX() < minX || pos.getX() > maxX ||
+                pos.getY() < minY || pos.getY() > maxY ||
+                pos.getZ() < minZ || pos.getZ() > maxZ)
             {
-                BlockHitResult hit = net.minecraft.world.phys.AABB.clip(ImmutableList.of(FULL_BLOCK_BOUNDS), eyesPos, lookEndPos, pos);
+                continue;
+            }
 
-                if (hit != null)
+            BlockHitResult hit = net.minecraft.world.phys.AABB.clip(FULL_BLOCK_BOUNDS, eyesPos, lookEndPos, pos);
+            if (hit != null)
+            {
+                double distance = hit.getLocation().distanceToSqr(eyesPos);
+                if (distance < closest)
                 {
-                    double dist = hit.getLocation().distanceTo(eyesPos);
-
-                    if (closest < 0 || dist < closest)
-                    {
-                        trace = new BlockHitResult(hit.getLocation(), hit.getDirection(), pos, false);
-                        closest = dist;
-                    }
+                    trace = hit;
+                    closest = distance;
                 }
             }
         }

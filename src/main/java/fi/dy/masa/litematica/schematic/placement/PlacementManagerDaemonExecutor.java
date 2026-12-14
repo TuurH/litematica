@@ -129,7 +129,7 @@ public class PlacementManagerDaemonExecutor implements IThreadDaemonExecutor<Pla
 	@Override
 	public boolean hasTasks()
 	{
-		return PlacementManagerDaemonHandler.INSTANCE.hasActiveTasks();
+		return PlacementManagerDaemonHandler.INSTANCE.hasTasks();
 	}
 
 	@Override
@@ -221,6 +221,16 @@ public class PlacementManagerDaemonExecutor implements IThreadDaemonExecutor<Pla
 	@Override
 	public void processTask(PlacementManagerTask task) throws InterruptedException
 	{
-		task.run();
+		try
+		{
+			task.run();
+		}
+		finally
+		{
+			if (task instanceof PlacementManagerTaskRebuild rebuild)
+			{
+				PlacementManagerDaemonHandler.INSTANCE.finishRebuild(rebuild);
+			}
+		}
 	}
 }
