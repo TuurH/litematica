@@ -103,7 +103,7 @@ public final class RemoteChunkSession implements AutoCloseable {
     /** Fill the request window before waiting for any individual reply. */
     public void prefetch(Collection<ChunkPos> positions) { prefetch(positions, Set.of()); }
     public void prefetch(Collection<ChunkPos> positions, Set<ChunkPos> excluded) {
-        if (failed() || !available()) return;
+        if (failed() || !available() || System.nanoTime() < retryAt) return;
         for (ChunkPos pos : positions) {
             if (reads.size() >= Math.min(window, serverWindow) || snapshots.size() + reads.size() >= capacity) break;
             if (excluded.contains(pos) || (blocksOnly && fi.dy.masa.litematica.util.WorldUtils.isClientChunkLoaded(source, pos.x(), pos.z()))) continue;

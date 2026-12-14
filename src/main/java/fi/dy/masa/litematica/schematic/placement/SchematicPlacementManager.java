@@ -72,13 +72,14 @@ public class SchematicPlacementManager
 {
     protected final CopyOnWriteArrayList<SchematicPlacement> schematicPlacements;
     protected final ConcurrentHashMap<ChunkPos, CopyOnWriteArrayList<SchematicPlacement>> schematicsTouchingChunk;
-    protected final ConcurrentHashMap<Long, CopyOnWriteArrayList<PlacementPart>> touchedVolumesInChunk;
+    protected final ConcurrentHashMap<Long, List<PlacementPart>> touchedVolumesInChunk;
     protected final Set<ChunkPos> chunksPreChange;
     protected final List<ChunkPos> visibleChunks;
     protected final Supplier<WorldSchematic> worldSupplier;
     protected final LinkedBlockingQueue<PlacementManagerTask> pendingTasks;
     protected ChunkPos lastVisibleChunksSortPos;
-    protected volatile boolean visibleChunksNeedsUpdate;
+    private final AtomicBoolean visibleChunksNeedsUpdate = new AtomicBoolean(true);
+    private int lastVisibleChunksRenderDistance = -1;
     private final int tickRate = 7;      // in seconds
     private long lastTick;
     private long lastEmptyCheck;
@@ -110,7 +111,7 @@ public class SchematicPlacementManager
 
     public void setVisibleSubChunksNeedsUpdate()
     {
-        this.visibleChunksNeedsUpdate = true;
+        this.visibleChunksNeedsUpdate.set(true);
     }
 
     protected boolean hasTimeToExecuteMoreTasks()
@@ -163,7 +164,6 @@ public class SchematicPlacementManager
                 PlacementManagerDaemonHandler.INSTANCE.addTask(task);
             }
 
-            this.pendingTasks.clear();
         }
 
         if ((now - this.lastTick) > this.getTickRateMs())
@@ -289,31 +289,15 @@ public class SchematicPlacementManager
         {
             return false;
         }
-        else
+        ClientLevel world = Minecraft.getInstance().level;
+        if (world == null)
         {
-            AtomicBoolean shouldRender = new AtomicBoolean(false);
+            return false;
+        }
 
-            this.schematicPlacements.forEach(
-                    pl ->
-                    {
-                        RequiredEnabled re = RequiredEnabled.PLACEMENT_ENABLED;
-
-                        if (pl.matchesRequirement(re))
-                        {
-                            Set<ChunkPos> touchedChunks = pl.getTouchedChunks(re);
-
-                            for (ChunkPos cp : touchedChunks)
-                            {
-                                if (this.canHandleChunk(Minecraft.getInstance().level, cp.x(), cp.z()))
-                                {
-                                    shouldRender.set(true);
-                                    break;
-                                }
-                            }
-                        }
-                    });
-
-            if (shouldRender.get())
+        for (ChunkPos pos : this.schematicsTouchingChunk.keySet())
+        {
+            if (this.canHandleChunk(world, pos.x(), pos.z()))
             {
                 return true;
             }
@@ -365,53 +349,62 @@ public class SchematicPlacementManager
         return this.visibleChunks.size();
     }
 
-    public List<ChunkPos> getAndUpdateVisibleChunks(ChunkPos viewChunk)
+    public List<ChunkPos> getAndUpdateVisibleChunks(ChunkPos viewChunk, int renderDistance)
     {
-        if (this.visibleChunksNeedsUpdate)
+        if (this.visibleChunksNeedsUpdate.getAndSet(false) ||
+            !viewChunk.equals(this.lastVisibleChunksSortPos) ||
+            renderDistance != this.lastVisibleChunksRenderDistance)
         {
             this.visibleChunks.clear();
-            WorldSchematic worldSchematic = this.worldSupplier.get();
-            LayerRange range = DataManager.getRenderLayerRange();
+            WorldSchematic world = this.worldSupplier.get();
 
-            if (worldSchematic != null)
+            if (world != null)
             {
-                int minY = worldSchematic.getMinY();
-                int maxY = worldSchematic.getMaxY() - 1;
+                var chunkSource = world.getChunkSource();
+                LayerRange range = DataManager.getRenderLayerRange();
+                int minY = world.getMinY();
+                int maxY = world.getMaxY();
+                int width = renderDistance * 2 + 1;
 
-                ImmutableList<ChunkSchematic> values = worldSchematic.getChunkSource().getLoadedValueSet();
-
-                for (ChunkSchematic entry : values)
+                if (chunkSource.getLoadedChunksCount() <= width * width)
                 {
-                    ChunkPos pos = entry.getPos();
-//                    int minX = ChunkPos.getX(posLong) << 4;
-//                    int minZ = ChunkPos.getZ(posLong) << 4;
-                    int minX = pos.getMinBlockX();
-                    int minZ = pos.getMinBlockZ();
-                    int maxX = pos.getMaxBlockX();
-                    int maxZ = pos.getMaxBlockZ();
-
-                    if (range.intersectsBox(minX, minY, minZ, maxX, maxY, maxZ))
+                    chunkSource.forEachLoadedChunk(chunk ->
+                            this.addVisibleChunk(chunk, viewChunk, renderDistance, range, minY, maxY));
+                }
+                else
+                {
+                    for (int z = viewChunk.z() - renderDistance; z <= viewChunk.z() + renderDistance; z++)
                     {
-                        if (entry.getState().atLeast(ChunkSchematicState.LOADED))
+                        for (int x = viewChunk.x() - renderDistance; x <= viewChunk.x() + renderDistance; x++)
                         {
-                            this.visibleChunks.add(pos);
+                            ChunkSchematic chunk = chunkSource.getChunkIfExists(x, z);
+                            if (chunk != null)
+                            {
+                                this.addVisibleChunk(chunk, viewChunk, renderDistance, range, minY, maxY);
+                            }
                         }
                     }
                 }
 
                 this.visibleChunks.sort(new ChunkPosDistanceComparator(viewChunk));
-                this.lastVisibleChunksSortPos = viewChunk;
             }
 
-            this.visibleChunksNeedsUpdate = false;
-        }
-        else if (viewChunk.equals(this.lastVisibleChunksSortPos) == false)
-        {
-            this.visibleChunks.sort(new ChunkPosDistanceComparator(viewChunk));
             this.lastVisibleChunksSortPos = viewChunk;
+            this.lastVisibleChunksRenderDistance = renderDistance;
         }
 
         return this.visibleChunks;
+    }
+
+    private void addVisibleChunk(ChunkSchematic chunk, ChunkPos center, int distance, LayerRange layers, int minY, int maxY)
+    {
+        ChunkPos pos = chunk.getPos();
+        if (Math.abs(pos.x() - center.x()) <= distance && Math.abs(pos.z() - center.z()) <= distance &&
+            chunk.getState().atLeast(ChunkSchematicState.LOADED) &&
+            layers.intersectsBox(pos.getMinBlockX(), minY, pos.getMinBlockZ(), pos.getMaxBlockX(), maxY, pos.getMaxBlockZ()))
+        {
+            this.visibleChunks.add(pos);
+        }
     }
 
     public List<SchematicPlacement> getAllSchematicsPlacements()
@@ -421,29 +414,23 @@ public class SchematicPlacementManager
 
     protected List<SchematicPlacement> getAllSchematicsTouchingChunk(ChunkPos pos)
     {
-        return this.schematicsTouchingChunk.getOrDefault(pos, new CopyOnWriteArrayList<>());
+        var placements = this.schematicsTouchingChunk.get(pos);
+        return placements == null ? List.of() : placements;
     }
 
     public List<PlacementPart> getPlacementPartsInChunk(int chunkX, int chunkZ)
     {
-        return this.touchedVolumesInChunk.getOrDefault(ChunkPos.pack(chunkX, chunkZ), new CopyOnWriteArrayList<>());
+        return this.touchedVolumesInChunk.getOrDefault(ChunkPos.pack(chunkX, chunkZ), List.of());
     }
 
     public List<PlacementPart> getAllPlacementsTouchingChunk(BlockPos pos)
     {
-        return this.touchedVolumesInChunk.getOrDefault(ChunkPos.pack(pos.getX() >> 4, pos.getZ() >> 4), new CopyOnWriteArrayList<>());
+        return this.getPlacementPartsInChunk(pos.getX() >> 4, pos.getZ() >> 4);
     }
 
     public int getPlacementPartsInChunkCount(int chunkX, int chunkZ)
     {
-        long longPos = ChunkPos.pack(chunkX, chunkZ);
-
-        if (this.touchedVolumesInChunk.containsKey(longPos))
-        {
-            return this.touchedVolumesInChunk.get(longPos).size();
-        }
-
-        return 0;
+        return this.getPlacementPartsInChunk(chunkX, chunkZ).size();
     }
 
     public int getTouchedChunksCount()
@@ -644,7 +631,7 @@ public class SchematicPlacementManager
 //            PlacementManagerDaemonHandler.INSTANCE.removeUnloadTasksFor(pos.x, pos.z);
         }
 
-        this.markChunksForRebuild(placement);
+        this.markChunksForRebuild(chunks);
         this.onPlacementModified(placement);
     }
 
@@ -738,8 +725,6 @@ public class SchematicPlacementManager
             this.updateTouchedBoxesInChunk(pos);
         }
 
-        this.markChunksForUnload(toUnload);
-        this.markChunksForRebuild(toRebuild);
 //        System.out.printf("toUnload: %d / toRebuild: %d / chunkPost: %d\n", toUnload.size(), toRebuild.size(), chunksPost.size());
 
         for (ChunkPos pos : chunksPost)
@@ -755,6 +740,9 @@ public class SchematicPlacementManager
             this.updateTouchedBoxesInChunk(pos);
         }
 
+        this.markChunksForUnload(toUnload);
+        this.markChunksForRebuild(toRebuild);
+
         if (changed)
         {
             this.lastSchematicChange = System.currentTimeMillis();
@@ -768,31 +756,25 @@ public class SchematicPlacementManager
     protected void updateTouchedBoxesInChunk(ChunkPos pos)
     {
         long chunkPosLong = pos.pack();
-        this.touchedVolumesInChunk.remove(chunkPosLong);
-
-        CopyOnWriteArrayList<SchematicPlacement> placements = this.schematicsTouchingChunk.get(pos);
-
-        if (placements != null && placements.isEmpty() == false)
+        List<PlacementPart> parts = new ArrayList<>();
+        for (SchematicPlacement placement : this.getAllSchematicsTouchingChunk(pos))
         {
-            for (SchematicPlacement placement : placements)
+            if (placement.matchesRequirement(RequiredEnabled.RENDERING_ENABLED))
             {
-                if (placement.matchesRequirement(RequiredEnabled.RENDERING_ENABLED) == false)
+                for (var entry : placement.getBoxesWithinChunk(pos.x(), pos.z()).entrySet())
                 {
-                    continue;
-                }
-
-                Map<String, IntBoundingBox> boxMap = placement.getBoxesWithinChunk(pos.x(), pos.z());
-
-                if (boxMap.isEmpty() == false)
-                {
-                    List<PlacementPart> list = this.touchedVolumesInChunk.computeIfAbsent(chunkPosLong, p -> new CopyOnWriteArrayList<>());
-
-                    for (Map.Entry<String, IntBoundingBox> entry : boxMap.entrySet())
-                    {
-                        list.add(new PlacementPart(placement, entry.getKey(), entry.getValue()));
-                    }
+                    parts.add(new PlacementPart(placement, entry.getKey(), entry.getValue()));
                 }
             }
+        }
+
+        if (parts.isEmpty())
+        {
+            this.touchedVolumesInChunk.remove(chunkPosLong);
+        }
+        else
+        {
+            this.touchedVolumesInChunk.put(chunkPosLong, List.copyOf(parts));
         }
     }
 
@@ -839,13 +821,18 @@ public class SchematicPlacementManager
 
     private void markChunksForRebuild(Collection<ChunkPos> chunks)
     {
-//        System.out.printf("rebuilding %d chunks: %s\n", chunks.size(), chunks);
-        chunks.forEach(
-                pos ->
-                {
-                    this.markChunkForRebuild(pos);
-                }
-        );
+        ClientLevel clientWorld = Minecraft.getInstance().level;
+        WorldSchematic schematicWorld = this.worldSupplier.get();
+        boolean loadEntire = Configs.Generic.LOAD_ENTIRE_SCHEMATICS.getBooleanValue();
+        for (ChunkPos pos : chunks)
+        {
+            // Unloaded client chunks are rebuilt when onClientChunkLoad fires.
+            if (loadEntire || clientWorld == null || WorldUtils.isClientChunkLoaded(clientWorld, pos.x(), pos.z()) ||
+                (schematicWorld != null && schematicWorld.getChunkSource().hasChunk(pos.x(), pos.z())))
+            {
+                this.markChunkForRebuild(pos);
+            }
+        }
     }
 
     public void markChunkForRebuild(ChunkPos pos)
@@ -855,7 +842,6 @@ public class SchematicPlacementManager
 
     public void markChunkForRebuild(int cx, int cz)
     {
-        PlacementManagerDaemonHandler.INSTANCE.removeAllTasksFor(cx, cz);
         PlacementManagerDaemonHandler.INSTANCE.addTask(new PlacementManagerTaskRebuild(this.worldSupplier, cx, cz));
     }
 

@@ -1,10 +1,14 @@
 package fi.dy.masa.litematica.schematic.placement;
 
+import java.util.ArrayDeque;
 import java.util.ConcurrentModificationException;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.locks.ReentrantLock;
+
+import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.world.level.ChunkPos;
@@ -24,17 +28,17 @@ public class PlacementManagerDaemonHandler implements IThreadDaemonHandler<Place
 	public static final int MIN_PLATFORM_THREADS = 2;                       // The hard min limit of usable Threads
 	public static final int MAX_PLATFORM_THREADS = calculateMaxThreads();   // The hard max limit of usable Threads
 	private static final float TASK_INTERVAL = 1.50F;                       // The amount of time in between task check updates
-	private static final int MAX_DEFERRED_CAP = 850;                        // The approx amount of tasks that can be queued before they are deferred for each task interval
 	private boolean useVirtual = false;
 	private final String namePrefix = Reference.MOD_NAME+" Placement Manager";
 	private int threadCount;
 	private final ConcurrentHashMap<String, ThreadExecutorPair<PlacementManagerTask>> threadMap;
-	private final LinkedBlockingQueue<PlacementManagerTask> queueRebuild = new LinkedBlockingQueue<>();
-	private final LinkedBlockingQueue<PlacementManagerTask> queueOther = new LinkedBlockingQueue<>();
-	private final LinkedBlockingQueue<PlacementManagerTask> deferredQueue = new LinkedBlockingQueue<>();
+	private final Long2ObjectLinkedOpenHashMap<PlacementManagerTask> queueRebuild = new Long2ObjectLinkedOpenHashMap<>();
+	private final LongOpenHashSet runningRebuilds = new LongOpenHashSet();
+	private final Long2ObjectOpenHashMap<PlacementManagerTask> rebuildAgain = new Long2ObjectOpenHashMap<>();
+	private final ArrayDeque<PlacementManagerTask> queueOther = new ArrayDeque<>();
 	private final ReentrantLock lock = new ReentrantLock();
 	private long lastTick;
-	private boolean processing = false;
+	private volatile boolean processing = false;
 	private boolean forceStop = false;
 
 	private static int calculateMaxThreads()
@@ -88,11 +92,6 @@ public class PlacementManagerDaemonHandler implements IThreadDaemonHandler<Place
 	public String getName()
 	{
 		return this.namePrefix;
-	}
-
-	private int getDeferredCap()
-	{
-		return MAX_DEFERRED_CAP;
 	}
 
 	private int getClampedThreadCount(final int count)
@@ -254,18 +253,24 @@ public class PlacementManagerDaemonHandler implements IThreadDaemonHandler<Place
 	@Override
 	public synchronized void addTask(PlacementManagerTask newTask)
 	{
-		if (this.checkIfTasksAreFull())
+		final boolean empty = !this.hasTasks();
+
+		if (newTask instanceof PlacementManagerTaskRebuild)
 		{
-			this.deferredQueue.offer(newTask);
-			return;
+			long key = newTask.pos().pack();
+			if (this.runningRebuilds.contains(key))
+			{
+				this.rebuildAgain.put(key, newTask);
+				this.processing = true;
+				return;
+			}
+
+			// Keep the first queue position when several changes request the same rebuild.
+			this.queueRebuild.put(key, newTask);
 		}
-
-		final boolean empty = this.getTaskCount() == 0;
-
-		switch (newTask)
+		else
 		{
-			case PlacementManagerTaskRebuild tL -> this.queueRebuild.offer(newTask);
-			default -> this.queueOther.offer(newTask);
+			this.queueOther.offer(newTask);
 		}
 
 		if (empty)
@@ -284,78 +289,42 @@ public class PlacementManagerDaemonHandler implements IThreadDaemonHandler<Place
 	@Override
 	public synchronized PlacementManagerTask getNextTask()
 	{
-		if (!this.queueRebuild.isEmpty())
-		{
-			return this.queueRebuild.poll();
-		}
-
-		if (!this.queueOther.isEmpty())
+		if (this.queueRebuild.isEmpty())
 		{
 			return this.queueOther.poll();
 		}
 
-		return null;
+		PlacementManagerTask task = this.queueRebuild.removeFirst();
+		this.runningRebuilds.add(task.pos().pack());
+		return task;
+	}
+
+	synchronized void finishRebuild(PlacementManagerTaskRebuild task)
+	{
+		long key = task.pos().pack();
+		this.runningRebuilds.remove(key);
+		PlacementManagerTask next = this.rebuildAgain.remove(key);
+		if (next != null)
+		{
+			this.queueRebuild.put(key, next);
+		}
 	}
 
 	protected synchronized int getTaskCount()
 	{
-		return this.queueRebuild.size() + this.queueOther.size() + this.deferredQueue.size();
-	}
-
-	// Get any non-deferred tasks to be considered "active"
-	protected synchronized boolean hasActiveTasks()
-	{
-		return !this.queueRebuild.isEmpty() || !this.queueOther.isEmpty();
+		return this.queueRebuild.size() + this.queueOther.size();
 	}
 
 	@Override
 	public synchronized boolean hasTasks()
 	{
-		return !this.queueRebuild.isEmpty() || !this.queueOther.isEmpty() || !this.deferredQueue.isEmpty();
+		return !this.queueRebuild.isEmpty() || !this.queueOther.isEmpty();
 	}
 
 	@Override
 	public long getTaskInterval()
 	{
 		return MathUtils.floor(TASK_INTERVAL * 1000L);
-	}
-
-	private boolean checkIfTasksAreFull()
-	{
-		final int threadCount = this.threadMap.size();
-		final int total = this.queueRebuild.size() + this.queueOther.size();
-		final int calc = MathUtils.clamp((threadCount / 2), 1, threadCount) * this.getDeferredCap();
-		return total >= calc && total > 0;
-	}
-
-	protected boolean allDone()
-	{
-		if (this.queueRebuild.isEmpty() &&
-			this.queueOther.isEmpty())
-		{
-			if (!this.deferredQueue.isEmpty())
-			{
-				this.fillDeferredTasks();
-				return false;
-			}
-
-			return true;
-		}
-
-		return false;
-	}
-
-	private void fillDeferredTasks()
-	{
-		int cap = this.getDeferredCap();
-		int total = 0;
-		PlacementManagerTask task;
-
-		while (total < cap && (task = this.deferredQueue.poll()) != null)
-		{
-			this.addTask(task);
-			total++;
-		}
 	}
 
 	@Override
@@ -370,7 +339,7 @@ public class PlacementManagerDaemonHandler implements IThreadDaemonHandler<Place
 		{
 			if (mc.level != null)
 			{
-				if (this.processing && this.allDone())
+				if (this.processing && !this.hasAnyTasks())
 				{
 					Litematica.debugLog("PlacementManagerDaemonHandler:  All tasks complete");
 //					DataManager.getSchematicPlacementManager().setVisibleSubChunksNeedsUpdate();
@@ -430,21 +399,6 @@ public class PlacementManagerDaemonHandler implements IThreadDaemonHandler<Place
 		}
 	}
 
-	protected void removeRebuildTasksFor(int x, int z)
-	{
-		this.queueRebuild.removeIf(task -> task.cx() == x && task.cz() == z);
-	}
-
-	protected void removeOtherTasksFor(int x, int z)
-	{
-		this.queueOther.removeIf(task -> task.cx() == x && task.cz() == z);
-	}
-
-	protected void removeDeferredTasksFor(int x, int z)
-	{
-		this.deferredQueue.removeIf(task -> task.cx() == x && task.cz() == z);
-	}
-
 	public boolean hasAnyRebuildTasksFor(ChunkPos pos)
 	{
 		return this.hasAnyRebuildTasksFor(pos.x(), pos.z());
@@ -452,94 +406,40 @@ public class PlacementManagerDaemonHandler implements IThreadDaemonHandler<Place
 
 	public synchronized boolean hasAnyRebuildTasksFor(int cx, int cz)
 	{
-		return this.queueRebuild.stream().anyMatch(task -> (task.cx() == cx && task.cz() == cz));
+		long key = ChunkPos.pack(cx, cz);
+		return this.queueRebuild.containsKey(key) || this.runningRebuilds.contains(key);
 	}
 
-	public synchronized boolean hasAnyOtherTasksFor(int cx, int cz)
+	public synchronized boolean hasAnyTasks()
 	{
-		return this.queueOther.stream().anyMatch(task -> (task.cx() == cx && task.cz() == cz));
+		return this.hasTasks() || !this.runningRebuilds.isEmpty();
 	}
 
-	public synchronized boolean hasAnyDeferredTasksFor(int cx, int cz)
+	public synchronized boolean hasAnyTasksFor(int cx, int cz)
 	{
-		return this.deferredQueue.stream().anyMatch(task -> (task.cx() == cx && task.cz() == cz));
+		return this.hasAnyRebuildTasksFor(cx, cz) ||
+				this.queueOther.stream().anyMatch(task -> task.cx() == cx && task.cz() == cz);
 	}
 
-	public boolean hasAnyTasks()
+	protected synchronized void removeAllTasksFor(int cx, int cz)
 	{
-		return  this.hasAnyRebuildTasks() ||
-				this.hasAnyOtherTasks()  || this.hasAnyDeferredTasks();
+		long key = ChunkPos.pack(cx, cz);
+		this.queueRebuild.remove(key);
+		this.rebuildAgain.remove(key);
+		this.queueOther.removeIf(task -> task.cx() == cx && task.cz() == cz);
 	}
 
-	public boolean hasAnyRebuildTasks()
+	public synchronized String getDebugString()
 	{
-		return !this.queueRebuild.isEmpty();
+		return String.format("T: %02d RB: %03d O: %02d",
+		                     this.threadMap.size(), this.queueRebuild.size(), this.queueOther.size());
 	}
 
-	public boolean hasAnyOtherTasks()
+	public synchronized void clearAllTasks()
 	{
-		return !this.queueOther.isEmpty();
-	}
-
-	public boolean hasAnyDeferredTasks()
-	{
-		return !this.deferredQueue.isEmpty();
-	}
-
-	public boolean hasAnyTasksFor(int cx, int cz)
-	{
-		return
-				this.hasAnyRebuildTasksFor(cx, cz) ||
-				this.hasAnyOtherTasksFor(cx, cz) ||
-				this.hasAnyDeferredTasksFor(cx, cz);
-	}
-
-	protected void removeAllTasksFor(int cx, int cz)
-	{
-		this.removeOtherTasksFor(cx, cz);
-		this.removeRebuildTasksFor(cx, cz);
-		this.removeDeferredTasksFor(cx, cz);
-	}
-
-	protected void removeAllRebuildTasks()
-	{
-		synchronized (this.queueRebuild)
-		{
-			this.queueRebuild.clear();
-		}
-	}
-
-	protected void removeAllOtherTasks()
-	{
-		synchronized (this.queueOther)
-		{
-			this.queueOther.clear();
-		}
-	}
-
-	protected void removeAllDeferredTasks()
-	{
-		synchronized (this.deferredQueue)
-		{
-			this.deferredQueue.clear();
-		}
-	}
-
-	public String getDebugString()
-	{
-		return String.format("T: %02d RB: %03d O: %02d D: %02d",
-		                     this.threadMap.size(),
-		                     this.queueRebuild.size(),
-		                     this.queueOther.size(),
-		                     this.deferredQueue.size()
-		);
-	}
-
-	public void clearAllTasks()
-	{
-		this.removeAllRebuildTasks();
-		this.removeAllOtherTasks();
-		this.removeAllDeferredTasks();
+		this.queueRebuild.clear();
+		this.rebuildAgain.clear();
+		this.queueOther.clear();
 		this.processing = false;
 	}
 

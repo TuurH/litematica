@@ -7,7 +7,8 @@ import javax.annotation.Nullable;
 import com.google.common.collect.HashMultimap;
 import com.google.common.collect.Lists;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
-import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
 import org.apache.commons.lang3.tuple.MutablePair;
 import org.apache.commons.lang3.tuple.Pair;
 
@@ -42,20 +43,18 @@ import fi.dy.masa.litematica.world.WorldSchematic;
 
 public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
 {
-    private static final MutablePair<BlockState, BlockState> MUTABLE_PAIR = new MutablePair<>();
-    private static final BlockPos.MutableBlockPos MUTABLE_POS = new BlockPos.MutableBlockPos();
     private static final List<SchematicVerifier> ACTIVE_VERIFIERS = new ArrayList<>();
 
-    private final HashMultimap<Pair<BlockState, BlockState>, BlockPos> missingBlocksPositions = HashMultimap.create();
-    private final HashMultimap<Pair<BlockState, BlockState>, BlockPos> extraBlocksPositions = HashMultimap.create();
-    private final HashMultimap<Pair<BlockState, BlockState>, BlockPos> wrongBlocksPositions = HashMultimap.create();
-    private final HashMultimap<Pair<BlockState, BlockState>, BlockPos> wrongStatesPositions = HashMultimap.create();
-    private final HashMultimap<Pair<BlockState, BlockState>, BlockPos> diffBlocksPositions = HashMultimap.create();
+    private final Map<Pair<BlockState, BlockState>, MismatchGroup> missingBlocksPositions = new HashMap<>();
+    private final Map<Pair<BlockState, BlockState>, MismatchGroup> extraBlocksPositions = new HashMap<>();
+    private final Map<Pair<BlockState, BlockState>, MismatchGroup> wrongBlocksPositions = new HashMap<>();
+    private final Map<Pair<BlockState, BlockState>, MismatchGroup> wrongStatesPositions = new HashMap<>();
+    private final Map<Pair<BlockState, BlockState>, MismatchGroup> diffBlocksPositions = new HashMap<>();
     private final Object2IntOpenHashMap<BlockState> correctStateCounts = new Object2IntOpenHashMap<>();
-    private final Object2ObjectOpenHashMap<BlockPos, BlockMismatch> blockMismatches = new Object2ObjectOpenHashMap<>();
+    private final Long2ObjectOpenHashMap<MismatchGroup> blockMismatches = new Long2ObjectOpenHashMap<>();
+    private final MutablePair<BlockState, BlockState> statePair = new MutablePair<>();
     private final HashSet<Pair<BlockState, BlockState>> ignoredMismatches = new HashSet<>();
-    /** Render priority for equally distant positions. */
-    private static final MismatchType[] RENDER_ORDER = { MismatchType.WRONG_BLOCK, MismatchType.DIFF_BLOCK,
+    private static final MismatchType[] RENDER_TYPES = { MismatchType.WRONG_BLOCK, MismatchType.DIFF_BLOCK,
             MismatchType.WRONG_STATE, MismatchType.EXTRA, MismatchType.MISSING };
     /** Rebuild the closest-positions overlay after the player moved this far (squared blocks). */
     private static final int OVERLAY_MOVE_DIST_SQ = 4;
@@ -74,10 +73,24 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
     private final Map<ChunkPos, CompletableFuture<ChunkComparison>> scanJobs = new LinkedHashMap<>();
     private fi.dy.masa.litematica.network.RemoteChunkSession remote;
 
+    private static final class MismatchGroup
+    {
+        final Pair<BlockState, BlockState> states;
+        final BlockMismatch display;
+        final VerifierMismatchPositions positions;
+
+        MismatchGroup(MismatchType type, Pair<BlockState, BlockState> states)
+        {
+            this.states = states;
+            this.display = new BlockMismatch(type, states.getLeft(), states.getRight(), 1);
+            this.positions = new VerifierMismatchPositions(type);
+        }
+    }
+
     private static class ChunkTally
     {
         final Object2IntOpenHashMap<BlockState> correct = new Object2IntOpenHashMap<>();
-        final List<BlockPos> mismatches = new ArrayList<>();
+        final LongArrayList mismatches = new LongArrayList();
         int schematic;
         int client;
         int correctNonAir;
@@ -529,19 +542,44 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
             if (value <= 0) this.correctStateCounts.removeInt(entry.getKey());
             else this.correctStateCounts.put(entry.getKey(), value);
         }
-        for (BlockPos block : previous.mismatches)
+        long chunkKey = pos.pack();
+        var positions = previous.mismatches.iterator();
+        while (positions.hasNext())
         {
-            BlockMismatch mismatch = this.blockMismatches.remove(block);
-            if (mismatch != null)
-                this.getMapForMismatchType(mismatch.mismatchType).remove(Pair.of(mismatch.stateExpected, mismatch.stateFound), block);
+            long block = positions.nextLong();
+            MismatchGroup group = this.blockMismatches.remove(block);
+            if (group != null && group.positions.removeChunk(chunkKey))
+            {
+                this.getMapForMismatchType(group.display.mismatchType).remove(group.states);
+            }
         }
     }
 
-    private java.util.function.Supplier<ChunkComparison> snapshotComparison(ChunkPos pos, ChunkAccess actual)
+    private java.util.function.Supplier<ChunkComparison> prepareComparison(ChunkPos pos, ChunkAccess actual, boolean copyActual)
     {
         Map<String, IntBoundingBox> enabledBoxes = this.schematicPlacement.getBoxesWithinChunk(pos.x(), pos.z());
         if (enabledBoxes.isEmpty())
             return () -> new ChunkComparison(Map.of(), Map.of(), List.of(), 0, 0, 0);
+        List<IntBoundingBox> boxes = new ArrayList<>();
+        LayerRange range = DataManager.getRenderLayerRange();
+        boolean ranged = this.schematicPlacement.getSchematicVerifierType() == BlockInfoListType.RENDER_LAYERS;
+        for (IntBoundingBox box : enabledBoxes.values())
+        {
+            int x1 = box.minX(), y1 = box.minY(), z1 = box.minZ();
+            int x2 = box.maxX(), y2 = box.maxY(), z2 = box.maxZ();
+            if (ranged) switch (range.getAxis())
+            {
+                case X -> { x1 = Math.max(x1, range.getMinLayerBoundary()); x2 = Math.min(x2, range.getMaxLayerBoundary()); }
+                case Y -> { y1 = Math.max(y1, range.getMinLayerBoundary()); y2 = Math.min(y2, range.getMaxLayerBoundary()); }
+                case Z -> { z1 = Math.max(z1, range.getMinLayerBoundary()); z2 = Math.min(z2, range.getMaxLayerBoundary()); }
+            }
+            if (x1 <= x2 && y1 <= y2 && z1 <= z2) boxes.add(new IntBoundingBox(x1, y1, z1, x2, y2, z2));
+        }
+        int minY = this.worldClient.getMinY(), maxY = this.worldClient.getMaxY() + 1;
+        boxes.removeIf(box -> box.maxY() < minY || box.minY() >= maxY);
+        if (boxes.isEmpty())
+            return () -> new ChunkComparison(Map.of(), Map.of(), List.of(), 0, 0, 0);
+
         var blockChunk = new fi.dy.masa.litematica.world.ChunkSchematic(this.worldSchematic, pos)
         {
             @Override
@@ -561,24 +599,21 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
                 container, Map.of(), this.schematicPlacement.getOrigin(), this.schematicPlacement, sub) == null)
                 throw new IllegalStateException("Cannot rebuild region '" + name + "' in chunk " + pos + "; re-enable or reload the placement and refresh");
         }
-        LevelChunkSection[] found = Arrays.stream(actual.getSections()).map(LevelChunkSection::copy).toArray(LevelChunkSection[]::new);
-        LevelChunkSection[] want = expected.getWrapped().getSections();
-        List<IntBoundingBox> boxes = new ArrayList<>();
-        LayerRange range = DataManager.getRenderLayerRange();
-        boolean ranged = this.schematicPlacement.getSchematicVerifierType() == BlockInfoListType.RENDER_LAYERS;
-        for (IntBoundingBox box : enabledBoxes.values())
+        LevelChunkSection[] actualSections = actual.getSections();
+        LevelChunkSection[] found = copyActual ? new LevelChunkSection[actualSections.length] : actualSections;
+        if (copyActual)
         {
-            int x1 = box.minX(), y1 = box.minY(), z1 = box.minZ();
-            int x2 = box.maxX(), y2 = box.maxY(), z2 = box.maxZ();
-            if (ranged) switch (range.getAxis())
+            for (IntBoundingBox box : boxes)
             {
-                case X -> { x1 = Math.max(x1, range.getMinLayerBoundary()); x2 = Math.min(x2, range.getMaxLayerBoundary()); }
-                case Y -> { y1 = Math.max(y1, range.getMinLayerBoundary()); y2 = Math.min(y2, range.getMaxLayerBoundary()); }
-                case Z -> { z1 = Math.max(z1, range.getMinLayerBoundary()); z2 = Math.min(z2, range.getMaxLayerBoundary()); }
+                int first = (Math.max(box.minY(), minY) - minY) >> 4;
+                int last = (Math.min(box.maxY(), maxY - 1) - minY) >> 4;
+                for (int section = first; section <= last; section++)
+                {
+                    if (found[section] == null) found[section] = actualSections[section].copy();
+                }
             }
-            if (x1 <= x2 && y1 <= y2 && z1 <= z2) boxes.add(new IntBoundingBox(x1, y1, z1, x2, y2, z2));
         }
-        int minY = this.worldClient.getMinY(), maxY = this.worldClient.getMaxY();
+        LevelChunkSection[] want = expected.getWrapped().getSections();
         expected.clear();
         return () -> ChunkComparison.compare(found, want, boxes, minY, maxY);
     }
@@ -603,10 +638,13 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
         this.chunkTallies.put(pos, this.currentTally);
         try
         {
+            long chunkKey = pos.pack();
+            BlockPos.MutableBlockPos posForItem = new BlockPos.MutableBlockPos();
             for (var difference : result.differences())
             {
-                BlockPos bp = difference.pos();
-                this.checkBlockStates(bp.getX(), bp.getY(), bp.getZ(), difference.expected(), difference.found());
+                long packed = difference.pos();
+                posForItem.set(BlockPos.getX(packed), BlockPos.getY(packed), BlockPos.getZ(packed));
+                this.recordDifference(chunkKey, posForItem, difference.expected(), difference.found());
             }
         }
         finally { this.currentTally = null; }
@@ -614,10 +652,10 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
 
     private void scanChunk(ChunkPos pos, ChunkAccess actual)
     {
-        this.applyComparison(pos, this.snapshotComparison(pos, actual).get());
+        this.applyComparison(pos, this.prepareComparison(pos, actual, false).get());
     }
 
-    private HashMultimap<Pair<BlockState, BlockState>, BlockPos> getMapForMismatchType(MismatchType mismatchType)
+    private Map<Pair<BlockState, BlockState>, MismatchGroup> getMapForMismatchType(MismatchType mismatchType)
     {
         return switch (mismatchType)
         {
@@ -660,7 +698,7 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
                 else if (this.remote != null && this.remote.ensure(pos, 0)) actual = this.remote.snapshot(pos).chunk();
                 if (actual != null)
                 {
-                    var compare = this.snapshotComparison(pos, actual);
+                    var compare = this.prepareComparison(pos, actual, true);
                     this.scanJobs.put(pos, CompletableFuture.supplyAsync(compare, this.scanWorkers));
                     if (this.remote != null) this.remote.release(pos);
                 }
@@ -689,8 +727,11 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
         if (this.ignoredMismatches.contains(ignore) == false)
         {
             this.ignoredMismatches.add(ignore);
-            this.getMapForMismatchType(mismatch.mismatchType).removeAll(ignore);
-            this.blockMismatches.entrySet().removeIf(entry -> entry.getValue().equals(mismatch));
+            MismatchGroup group = this.getMapForMismatchType(mismatch.mismatchType).remove(ignore);
+            if (group != null)
+            {
+                group.positions.forEach(packed -> this.blockMismatches.remove(packed));
+            }
         }
 
         if (updateOverlay)
@@ -727,7 +768,8 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
     @Nullable
     public BlockMismatch getMismatchForPosition(BlockPos pos)
     {
-        return this.blockMismatches.get(pos);
+        MismatchGroup group = this.blockMismatches.get(pos.asLong());
+        return group == null ? null : group.display;
     }
 
     public List<BlockMismatch> getMismatchOverviewFor(MismatchType type)
@@ -761,11 +803,11 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
         return list;
     }
 
-    private void addCountFor(MismatchType mismatchType, HashMultimap<Pair<BlockState, BlockState>, BlockPos> map, List<BlockMismatch> list)
+    private void addCountFor(MismatchType mismatchType, Map<Pair<BlockState, BlockState>, MismatchGroup> map, List<BlockMismatch> list)
     {
-        for (Pair<BlockState, BlockState> pair : map.keySet())
+        for (MismatchGroup group : map.values())
         {
-            list.add(new BlockMismatch(mismatchType, pair.getLeft(), pair.getRight(), map.get(pair).size()));
+            list.add(new BlockMismatch(mismatchType, group.states.getLeft(), group.states.getRight(), group.positions.size()));
         }
     }
 
@@ -806,102 +848,75 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
         return list;
     }
 
-    private void checkBlockStates(int x, int y, int z, BlockState stateSchematic, BlockState stateClient)
+    private void recordDifference(long chunkKey, BlockPos pos, BlockState expected, BlockState found)
     {
-        BlockPos pos = new BlockPos(x, y, z);
-
-        if (stateClient != stateSchematic && (stateClient.isAir() == false || stateSchematic.isAir() == false))
+        if (Configs.Visuals.IGNORE_CROP_AGE.getBooleanValue() && BlockUtils.areStatesEqualIgnoringAge(expected, found))
         {
-            if (Configs.Visuals.IGNORE_CROP_AGE.getBooleanValue() &&
-                BlockUtils.areStatesEqualIgnoringAge(stateSchematic, stateClient))
-            {
-                ItemUtils.setItemForBlock(this.worldClient, pos, stateClient);
-                this.correctStateCounts.addTo(stateClient, 1);
-                this.currentTally.correct.addTo(stateClient, 1);
-
-                if (stateSchematic.isAir() == false)
-                {
-                    ++this.correctStatesCount;
-                    ++this.currentTally.correctNonAir;
-                }
-                return;
-            }
-
-            MUTABLE_PAIR.setLeft(stateSchematic);
-            MUTABLE_PAIR.setRight(stateClient);
-
-            if (this.ignoredMismatches.contains(MUTABLE_PAIR) == false)
-            {
-                BlockMismatch mismatch = null;
-
-                if (stateSchematic.isAir() == false)
-                {
-                    if (stateClient.isAir())
-                    {
-                        mismatch = new BlockMismatch(MismatchType.MISSING, stateSchematic, stateClient, 1);
-                        this.missingBlocksPositions.put(Pair.of(stateSchematic, stateClient), pos);
-                    }
-                    else
-                    {
-                        if (stateSchematic.getBlock() != stateClient.getBlock())
-                        {
-							// FIXME TODO
-                            if (Configs.Generic.ENABLE_DIFFERENT_BLOCKS.getBooleanValue() &&
-                                fi.dy.masa.malilib.util.game.BlockUtils.isInSameGroup(stateSchematic, stateClient))
-                            {
-                                if (fi.dy.masa.malilib.util.game.BlockUtils.matchPropertiesOnly(stateSchematic, stateClient))
-                                {
-                                    mismatch = new BlockMismatch(MismatchType.DIFF_BLOCK, stateSchematic, stateClient, 1);
-                                    this.diffBlocksPositions.put(Pair.of(stateSchematic, stateClient), pos);
-                                }
-                                else
-                                {
-                                    mismatch = new BlockMismatch(MismatchType.WRONG_STATE, stateSchematic, stateClient, 1);
-                                    this.wrongStatesPositions.put(Pair.of(stateSchematic, stateClient), pos);
-                                }
-                            }
-                            else
-                            {
-                                mismatch = new BlockMismatch(MismatchType.WRONG_BLOCK, stateSchematic, stateClient, 1);
-                                this.wrongBlocksPositions.put(Pair.of(stateSchematic, stateClient), pos);
-                            }
-                        }
-                        else
-                        {
-                            mismatch = new BlockMismatch(MismatchType.WRONG_STATE, stateSchematic, stateClient, 1);
-                            this.wrongStatesPositions.put(Pair.of(stateSchematic, stateClient), pos);
-                        }
-                    }
-                }
-                else if ((Configs.Visuals.IGNORE_EXISTING_FLUIDS.getBooleanValue() == false || stateClient.liquid() == false) &&
-                    !ignoreBlockRegistry.hasBlock(stateClient.getBlock()))
-                {
-                    mismatch = new BlockMismatch(MismatchType.EXTRA, stateSchematic, stateClient, 1);
-                    this.extraBlocksPositions.put(Pair.of(stateSchematic, stateClient), pos);
-                }
-
-                if (mismatch != null)
-                {
-                    this.blockMismatches.put(pos, mismatch);
-                    this.currentTally.mismatches.add(pos);
-
-                    ItemUtils.setItemForBlock(this.worldClient, pos, stateClient);
-                    ItemUtils.setItemForBlock(this.worldSchematic, pos, stateSchematic);
-                }
-            }
-        }
-        else
-        {
-            ItemUtils.setItemForBlock(this.worldClient, pos, stateClient);
-            this.correctStateCounts.addTo(stateClient, 1);
-            this.currentTally.correct.addTo(stateClient, 1);
-
-            if (stateSchematic.isAir() == false)
+            ItemUtils.setItemForBlock(this.worldClient, pos, found);
+            this.correctStateCounts.addTo(found, 1);
+            this.currentTally.correct.addTo(found, 1);
+            if (!expected.isAir())
             {
                 ++this.correctStatesCount;
                 ++this.currentTally.correctNonAir;
             }
+            return;
         }
+
+        this.statePair.setLeft(expected);
+        this.statePair.setRight(found);
+        if (this.ignoredMismatches.contains(this.statePair))
+        {
+            return;
+        }
+
+        MismatchType type = this.classifyDifference(expected, found);
+        if (type == null)
+        {
+            return;
+        }
+
+        Map<Pair<BlockState, BlockState>, MismatchGroup> groups = this.getMapForMismatchType(type);
+        MismatchGroup group = groups.get(this.statePair);
+        if (group == null)
+        {
+            Pair<BlockState, BlockState> states = Pair.of(expected, found);
+            group = new MismatchGroup(type, states);
+            groups.put(states, group);
+        }
+
+        long packedPos = pos.asLong();
+        group.positions.add(chunkKey, packedPos);
+        this.blockMismatches.put(packedPos, group);
+        this.currentTally.mismatches.add(packedPos);
+
+        ItemUtils.setItemForBlock(this.worldClient, pos, found);
+        ItemUtils.setItemForBlock(this.worldSchematic, pos, expected);
+    }
+
+    @Nullable
+    private MismatchType classifyDifference(BlockState expected, BlockState found)
+    {
+        if (expected.isAir())
+        {
+            return (Configs.Visuals.IGNORE_EXISTING_FLUIDS.getBooleanValue() && found.liquid()) ||
+                   this.ignoreBlockRegistry.hasBlock(found.getBlock()) ? null : MismatchType.EXTRA;
+        }
+        if (found.isAir())
+        {
+            return MismatchType.MISSING;
+        }
+        if (expected.getBlock() == found.getBlock())
+        {
+            return MismatchType.WRONG_STATE;
+        }
+        if (Configs.Generic.ENABLE_DIFFERENT_BLOCKS.getBooleanValue() &&
+            fi.dy.masa.malilib.util.game.BlockUtils.isInSameGroup(expected, found))
+        {
+            return fi.dy.masa.malilib.util.game.BlockUtils.matchPropertiesOnly(expected, found) ?
+                   MismatchType.DIFF_BLOCK : MismatchType.WRONG_STATE;
+        }
+        return MismatchType.WRONG_BLOCK;
     }
 
     /**
@@ -952,68 +967,39 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
         }
     }
 
-    /**
-     * Keeps the {@code maxEntries} selected mismatch positions closest to {@code centerPos}, closest first.
-     * Uses a bounded max-heap instead of sorting every selected position, which matters when a selected
-     * category holds millions of positions.
-     */
     private void combineClosestPositions(BlockPos centerPos, int maxEntries)
     {
         this.mismatchPositionsForRender.clear();
         this.mismatchBlockPositionsForRender.clear();
 
-        if (maxEntries <= 0)
+        List<VerifierMismatchPositions> selected = new ArrayList<>();
+        for (MismatchType type : RENDER_TYPES)
         {
-            return;
-        }
-
-        // Head = the farthest of the positions kept so far
-        PriorityQueue<MismatchRenderPos> closest = new PriorityQueue<>(new RenderPosComparator(centerPos, false));
-
-        for (MismatchType type : RENDER_ORDER)
-        {
-            HashMultimap<Pair<BlockState, BlockState>, BlockPos> sourceMap = this.getMapForMismatchType(type);
-
+            Map<Pair<BlockState, BlockState>, MismatchGroup> sourceMap = this.getMapForMismatchType(type);
             if (this.selectedCategories.contains(type))
             {
-                for (BlockPos pos : sourceMap.values())
+                for (MismatchGroup group : sourceMap.values())
                 {
-                    offerClosest(closest, type, pos, centerPos, maxEntries);
+                    selected.add(group.positions);
                 }
             }
             else
             {
                 for (BlockMismatch mismatch : this.selectedEntries.get(type))
                 {
-                    for (BlockPos pos : sourceMap.get(Pair.of(mismatch.stateExpected, mismatch.stateFound)))
+                    MismatchGroup group = sourceMap.get(Pair.of(mismatch.stateExpected, mismatch.stateFound));
+                    if (group != null)
                     {
-                        offerClosest(closest, type, pos, centerPos, maxEntries);
+                        selected.add(group.positions);
                     }
                 }
             }
         }
 
-        List<MismatchRenderPos> sorted = new ArrayList<>(closest);
-        sorted.sort(new RenderPosComparator(centerPos, true));
-
-        for (MismatchRenderPos entry : sorted)
+        this.mismatchPositionsForRender.addAll(VerifierMismatchPositions.closest(selected, centerPos, maxEntries));
+        for (MismatchRenderPos marker : this.mismatchPositionsForRender)
         {
-            this.mismatchPositionsForRender.add(entry);
-            this.mismatchBlockPositionsForRender.add(entry.pos);
-        }
-    }
-
-    private static void offerClosest(PriorityQueue<MismatchRenderPos> closest, MismatchType type,
-                                     BlockPos pos, BlockPos centerPos, int maxEntries)
-    {
-        if (closest.size() < maxEntries)
-        {
-            closest.add(new MismatchRenderPos(type, pos));
-        }
-        else if (pos.distSqr(centerPos) < closest.peek().pos.distSqr(centerPos))
-        {
-            closest.poll();
-            closest.add(new MismatchRenderPos(type, pos));
+            this.mismatchBlockPositionsForRender.add(marker.pos);
         }
     }
 
@@ -1119,24 +1105,6 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
 
     public record MismatchRenderPos(MismatchType type, BlockPos pos)
     { }
-
-    private record RenderPosComparator(BlockPos posReference, boolean closestFirst)
-            implements Comparator<MismatchRenderPos>
-    {
-        @Override
-        public int compare(MismatchRenderPos pos1, MismatchRenderPos pos2)
-        {
-            double dist1 = pos1.pos.distSqr(this.posReference);
-            double dist2 = pos2.pos.distSqr(this.posReference);
-
-            if (dist1 == dist2)
-            {
-                return 0;
-            }
-
-            return dist1 < dist2 == this.closestFirst ? -1 : 1;
-        }
-    }
 
     public enum MismatchType
     {

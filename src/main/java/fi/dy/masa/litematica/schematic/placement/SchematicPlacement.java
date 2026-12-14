@@ -483,12 +483,11 @@ public class SchematicPlacement
         }
 
         ImmutableMap.Builder<String, Box> builder = ImmutableMap.builder();
-        Map<String, BlockPos> areaSizes = this.schematic.getAreaSizes();
 
         for (Map.Entry<String, SubRegionPlacement> entry : this.relativeSubRegionPlacements.entrySet())
         {
             String name = entry.getKey();
-            BlockPos areaSize = areaSizes.get(name);
+            BlockPos areaSize = this.schematic.getAreaSize(name);
 
             if (areaSize == null)
             {
@@ -516,7 +515,6 @@ public class SchematicPlacement
     public ImmutableMap<String, Box> getSubRegionBoxFor(String regionName, RequiredEnabled required)
     {
         ImmutableMap.Builder<String, Box> builder = ImmutableMap.builder();
-        Map<String, BlockPos> areaSizes = this.schematic.getAreaSizes();
 
         SubRegionPlacement placement = this.relativeSubRegionPlacements.get(regionName);
 
@@ -524,7 +522,7 @@ public class SchematicPlacement
         {
             if (placement.matchesRequirement(required))
             {
-                BlockPos areaSize = areaSizes.get(regionName);
+                BlockPos areaSize = this.schematic.getAreaSize(regionName);
 
                 if (areaSize != null)
                 {

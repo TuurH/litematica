@@ -159,7 +159,8 @@ public class WorldPlacingUtils
 
         final int startY = 0;
         final int endY = Math.abs(regionSize.getY()) - 1;
-        BlockPos.MutableBlockPos posMutable = new BlockPos.MutableBlockPos();
+        BlockPos.MutableBlockPos sourcePos = new BlockPos.MutableBlockPos();
+        BlockPos.MutableBlockPos targetPos = new BlockPos.MutableBlockPos();
 
         //System.out.printf("sx: %d, sy: %d, sz: %d => ex: %d, ey: %d, ez: %d\n", startX, startY, startZ, endX, endY, endZ);
 
@@ -183,44 +184,46 @@ public class WorldPlacingUtils
             mirrorSub = mirrorSub == Mirror.FRONT_BACK ? Mirror.LEFT_RIGHT : Mirror.FRONT_BACK;
         }
 
-        final int posMinRelMinusRegX = posMinRel.getX() - regionPos.getX();
-        final int posMinRelMinusRegY = posMinRel.getY() - regionPos.getY();
-        final int posMinRelMinusRegZ = posMinRel.getZ() - regionPos.getZ();
-
-//        dumpBlockEntityMap(blockEntityMap);
+        // A mirror or quarter turn maps the horizontal axes to fixed signed steps.
+        BlockPos offset = posMinRel.subtract(regionPos);
+        BlockPos transformedOrigin = PositionUtils.getTransformedPlacementPosition(offset, schematicPlacement, placement);
+        BlockPos stepX = PositionUtils.getTransformedPlacementPosition(offset.east(), schematicPlacement, placement)
+                                     .subtract(transformedOrigin);
+        BlockPos stepZ = PositionUtils.getTransformedPlacementPosition(offset.south(), schematicPlacement, placement)
+                                     .subtract(transformedOrigin);
+        BlockPos targetOrigin = transformedOrigin.offset(totalRegionPosTransformed);
+        boolean hasBlockEntityData = !blockEntityMap.isEmpty();
 
         for (int y = startY; y <= endY; ++y)
         {
+            int targetY = targetOrigin.getY() + y;
+            if (targetY < chunk.getWrapped().getMinY() || targetY > chunk.getWrapped().getMaxY())
+            {
+                continue;
+            }
+
             for (int z = startZ; z <= endZ; ++z)
             {
+                int rowX = targetOrigin.getX() + z * stepZ.getX();
+                int rowZ = targetOrigin.getZ() + z * stepZ.getZ();
                 for (int x = startX; x <= endX; ++x)
                 {
                     BlockState state = container.get(x, y, z);
 
-                    if (state.getBlock() == Blocks.STRUCTURE_VOID)
+                    if (state.getBlock() == Blocks.STRUCTURE_VOID ||
+                        (replace == ReplaceBehavior.WITH_NON_AIR && state.isAir()))
                     {
                         continue;
                     }
 
-                    posMutable.set(x, y, z);
-                    CompoundData teNBT = blockEntityMap.get(posMutable);
-                    BlockPos origPos = posMutable.immutable();
-
-                    posMutable.set(posMinRelMinusRegX + x,
-                                   posMinRelMinusRegY + y,
-                                   posMinRelMinusRegZ + z);
-
-                    BlockPos pos = PositionUtils.getTransformedPlacementPosition(posMutable, schematicPlacement, placement);
-                    pos = pos.offset(totalRegionPosTransformed);
-
-//                    BlockState stateOld = world.getBlockState(pos);
-                    BlockState stateOld = chunk.getBlockState(pos);
-
-                    if ((replace == ReplaceBehavior.NONE && stateOld.isAir() == false) ||
-                        (replace == ReplaceBehavior.WITH_NON_AIR && state.isAir() == true))
+                    targetPos.set(rowX + x * stepX.getX(), targetY, rowZ + x * stepX.getZ());
+                    if (replace == ReplaceBehavior.NONE && !chunk.getBlockState(targetPos).isAir())
                     {
                         continue;
                     }
+
+                    CompoundData teNBT = hasBlockEntityData ? blockEntityMap.get(sourcePos.set(x, y, z)) : null;
+                    BlockPos pos = state.hasBlockEntity() || teNBT != null ? targetPos.immutable() : targetPos;
 
                     // Fix inventory of adjacent chest sides when mirrored
                     if (state.hasBlockEntity() && state.is(Blocks.CHEST) &&
@@ -235,7 +238,7 @@ public class WorldPlacingUtils
                         if (mirrorMain != Mirror.NONE && axis != Direction.Axis.Y)
                         {
                             Direction facingAdj = type == ChestType.LEFT ? facing.getCounterClockWise(Direction.Axis.Y) : facing.getClockWise(Direction.Axis.Y);
-                            BlockPos posAdj = origPos.relative(facingAdj);
+                            BlockPos posAdj = sourcePos.set(x, y, z).relative(facingAdj);
 
                             if (blockEntityMap.containsKey(posAdj))
                             {

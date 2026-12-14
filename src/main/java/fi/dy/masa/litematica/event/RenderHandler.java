@@ -46,7 +46,7 @@ public class RenderHandler implements IRenderer
             if (Configs.InfoOverlays.VERIFIER_OVERLAY_ENABLED.getBooleanValue())
             {
                 profiler.popPush("overlay_mismatches");
-                OverlayRenderer.getInstance().renderSchematicVerifierMismatches(profiler);
+                OverlayRenderer.getInstance().renderSchematicVerifierMismatches(culling, profiler);
             }
 
             if (DataManager.getToolMode() == ToolMode.REBUILD)

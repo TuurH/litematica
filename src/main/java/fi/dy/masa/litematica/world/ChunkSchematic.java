@@ -85,7 +85,7 @@ public class ChunkSchematic extends LevelChunk
 
         int y = pos.getY();
 
-        if (stateOld == newState || y >= this.topY || y < this.bottomY)
+        if (stateOld == newState || y > this.topY || y < this.bottomY)
         {
             return null;
         }

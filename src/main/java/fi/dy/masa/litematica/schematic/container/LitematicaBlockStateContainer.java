@@ -187,9 +187,9 @@ public class LitematicaBlockStateContainer implements ILitematicaBlockStatePalet
         this.storage.setAt(index, id);
     }
 
-    protected int getIndex(int x, int y, int z)
+    protected long getIndex(int x, int y, int z)
     {
-        return (y * this.sizeLayer) + z * this.sizeX + x;
+        return ((long) y * this.sizeZ + z) * this.sizeX + x;
     }
 
     protected void setBits(int bitsIn, @Nullable long[] backingLongArray)

@@ -3,6 +3,7 @@ package fi.dy.masa.litematica.world;
 import java.util.Iterator;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import com.google.common.collect.ImmutableList;
@@ -92,6 +93,11 @@ public class ChunkManagerSchematic extends ChunkSource
     public ImmutableList<Long> getLoadedKeySet()
     {
         return ImmutableList.copyOf(this.loadedChunks.keySet());
+    }
+
+    public void forEachLoadedChunk(Consumer<ChunkSchematic> action)
+    {
+        this.loadedChunks.values().forEach(action);
     }
 
     public ImmutableList<ChunkSchematic> getLoadedValueSet()

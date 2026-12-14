@@ -1,6 +1,7 @@
 package fi.dy.masa.litematica.render;
 
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -10,6 +11,7 @@ import com.google.common.collect.ImmutableMap;
 import com.mojang.blaze3d.vertex.BufferBuilder;
 import com.mojang.blaze3d.vertex.MeshData;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.util.profiling.ProfilerFiller;
@@ -17,6 +19,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 
@@ -43,6 +46,7 @@ import fi.dy.masa.litematica.schematic.projects.SchematicProject;
 import fi.dy.masa.litematica.schematic.verifier.SchematicVerifier;
 import fi.dy.masa.litematica.schematic.verifier.SchematicVerifier.BlockMismatch;
 import fi.dy.masa.litematica.schematic.verifier.SchematicVerifier.MismatchRenderPos;
+import fi.dy.masa.litematica.schematic.verifier.SchematicVerifier.MismatchType;
 import fi.dy.masa.litematica.selection.AreaSelection;
 import fi.dy.masa.litematica.selection.Box;
 import fi.dy.masa.litematica.selection.SelectionManager;
@@ -371,7 +375,7 @@ public class OverlayRenderer
         }
     }
 
-    public void renderSchematicVerifierMismatches(ProfilerFiller profiler)
+    public void renderSchematicVerifierMismatches(@Nullable Frustum frustum, ProfilerFiller profiler)
     {
         profiler.push("render_mismatches");
 
@@ -389,14 +393,15 @@ public class OverlayRenderer
                 List<BlockPos> posList = verifier.getSelectedMismatchBlockPositionsForRender();
                 BlockHitResult trace = RayTraceUtils.traceToPositions(posList, entity, 128);
                 BlockPos posLook = trace != null && trace.getType() == HitResult.Type.BLOCK ? trace.getBlockPos() : null;
-                this.renderSchematicMismatches(list, posLook, profiler);
+                this.renderSchematicMismatches(list, posLook, frustum, profiler);
             }
         }
 
         profiler.pop();
     }
 
-    private void renderSchematicMismatches(List<MismatchRenderPos> posList, @Nullable BlockPos lookPos, ProfilerFiller profiler)
+    private void renderSchematicMismatches(List<MismatchRenderPos> posList, @Nullable BlockPos lookPos,
+                                           @Nullable Frustum frustum, ProfilerFiller profiler)
     {
         // DEBUG_LINES_MASA_SIMPLE_NO_DEPTH_NO_CULL
         profiler.push("batched_lines");
@@ -485,13 +490,21 @@ public class OverlayRenderer
 
             float alpha = (float) Configs.InfoOverlays.VERIFIER_ERROR_HIGHLIGHT_ALPHA.getDoubleValue();
 
+            Map<MismatchType, Color4f> sideColors = new EnumMap<>(MismatchType.class);
             for (MismatchRenderPos entry : posList)
             {
-                Color4f color = entry.type().getColor();
-                color = new Color4f(color.r, color.g, color.b, alpha);
-                fi.dy.masa.malilib.render.RenderUtils.renderAreaSidesBatched(entry.pos(), entry.pos(), color, 0.002, buffer);
-//                fi.dy.masa.malilib.render.RenderUtils.scheduleAreaSides(entry.pos(), entry.pos(), color);
-                // TODO (Rewrite) // TODO (Schedule--Add renderThrough)
+                BlockPos pos = entry.pos();
+                if (frustum != null && !frustum.isVisible(new AABB(pos).inflate(0.002)))
+                {
+                    continue;
+                }
+
+                Color4f color = sideColors.computeIfAbsent(entry.type(), type ->
+                {
+                    Color4f base = type.getColor();
+                    return new Color4f(base.r, base.g, base.b, alpha);
+                });
+                fi.dy.masa.malilib.render.RenderUtils.renderAreaSidesBatched(pos, pos, color, 0.002, buffer);
             }
 
             try
