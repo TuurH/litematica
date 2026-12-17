@@ -1219,6 +1219,8 @@
   "litematica.gui.button.schematic_verifier.refresh_loaded": "Refresh loaded chunks",
   "litematica.message.verifier_start_before_refresh": "Select a placement and start its verifier before refreshing loaded chunks.",
   "litematica.message.chunk_provider_error": "Chunk provider: %s",
+  "litematica.message.verifier.provider_unavailable": "Far chunks: %s - load the remaining chunks to verify them",
+  "litematica.message.verifier.provider_missing": "the chunk provider is not installed on this server",
   "litematica.config.generic.name.chunkProviderRequestWindow": "Chunk provider request window",
   "litematica.config.generic.comment.chunkProviderRequestWindow": "Maximum chunks requested concurrently. The server can impose a lower limit. Start a new scan after changing.",
   "litematica.config.generic.name.chunkProviderWorkers": "Chunk provider / verifier workers",

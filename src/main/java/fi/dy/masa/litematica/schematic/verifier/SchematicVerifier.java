@@ -83,6 +83,11 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
     private ExecutorService scanWorkers;
     private final Map<ChunkPos, CompletableFuture<ChunkComparison>> scanJobs = new LinkedHashMap<>();
     private fi.dy.masa.litematica.network.RemoteChunkSession remote;
+    /** Why far chunks cannot be fetched right now (shown in the info HUD), or null while the provider works. */
+    @Nullable private String remoteStatus;
+    private long remoteRetryAt;
+    private int remoteFailures;
+    private static final int MAX_REMOTE_RETRIES = 5;
 
     private static final class MismatchGroup
     {
@@ -403,6 +408,7 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
         {
             this.verificationActive = true;
             this.startScanWorkers();
+            this.remoteRetryAt = 0; this.remoteFailures = 0;
             if (this.remote == null && fi.dy.masa.litematica.network.RemoteChunkSession.available())
                 this.remote = new fi.dy.masa.litematica.network.RemoteChunkSession(false, true);
             this.updateRequiredChunksStringList();
@@ -479,6 +485,9 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
         this.chunkTallies.clear();
         this.verifiedBoxes.clear();
         this.lastRecheckNanos.clear();
+        this.remoteStatus = null;
+        this.remoteRetryAt = 0;
+        this.remoteFailures = 0;
 
         this.missingBlocksPositions.clear();
         this.diffBlocksPositions.clear();
@@ -612,25 +621,21 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
         if (boxes.isEmpty())
             return () -> new ChunkComparison(Map.of(), Map.of(), List.of(), 0, 0, 0);
 
-        var blockChunk = new fi.dy.masa.litematica.world.ChunkSchematic(this.worldSchematic, pos)
-        {
-            @Override
-            public BlockState setBlockState(BlockPos bp, BlockState state, int flags)
-            {
-                int section = this.getSectionIndex(bp.getY());
-                if (section < 0 || section >= this.getSections().length) return null;
-                return this.getSections()[section].setBlockState(bp.getX() & 15, bp.getY() & 15, bp.getZ() & 15, state);
-            }
-        };
-        var expected = new fi.dy.masa.litematica.world.ProtoChunkSchematic(blockChunk);
+        // Look up the regions here; the expected chunk itself is built on the scan worker. For a large schematic
+        // that build is most of the cost, and doing it on the client thread capped remote verification at a few
+        // chunks per tick.
+        List<RegionSource> regions = new ArrayList<>();
         for (String name : enabledBoxes.keySet())
         {
             var sub = this.schematicPlacement.getRelativeSubRegionPlacement(name);
             var container = this.schematicPlacement.getSchematic().getSubRegionContainer(name);
-            if (sub == null || container == null || WorldPlacingUtils.placeBlocksToProtoChunk(expected, pos, name,
-                container, Map.of(), this.schematicPlacement.getOrigin(), this.schematicPlacement, sub, VERIFY_REGIONS) == null)
+            if (sub == null || container == null)
                 throw new IllegalStateException("Cannot rebuild region '" + name + "' in chunk " + pos + "; re-enable or reload the placement and refresh");
+            regions.add(new RegionSource(name, sub, container));
         }
+        SchematicPlacement placement = this.schematicPlacement;
+        WorldSchematic schematicWorld = this.worldSchematic;
+        BlockPos origin = placement.getOrigin();
         LevelChunkSection[] actualSections = actual.getSections();
         LevelChunkSection[] found = copyActual ? new LevelChunkSection[actualSections.length] : actualSections;
         if (copyActual)
@@ -645,10 +650,31 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
                 }
             }
         }
-        LevelChunkSection[] want = expected.getWrapped().getSections();
-        expected.clear();
-        return () -> ChunkComparison.compare(found, want, boxes, minY, maxY);
+        return () ->
+        {
+            var blockChunk = new fi.dy.masa.litematica.world.ChunkSchematic(schematicWorld, pos)
+            {
+                @Override
+                public BlockState setBlockState(BlockPos bp, BlockState state, int flags)
+                {
+                    int section = this.getSectionIndex(bp.getY());
+                    if (section < 0 || section >= this.getSections().length) return null;
+                    return this.getSections()[section].setBlockState(bp.getX() & 15, bp.getY() & 15, bp.getZ() & 15, state);
+                }
+            };
+            var expected = new fi.dy.masa.litematica.world.ProtoChunkSchematic(blockChunk);
+            for (RegionSource region : regions)
+            {
+                if (WorldPlacingUtils.placeBlocksToProtoChunk(expected, pos, region.name(), region.container(), Map.of(),
+                        origin, placement, region.placement(), VERIFY_REGIONS) == null)
+                    throw new IllegalStateException("Cannot rebuild region '" + region.name() + "' in chunk " + pos + "; re-enable or reload the placement and refresh");
+            }
+            return ChunkComparison.compare(found, blockChunk.getSections(), boxes, minY, maxY);
+        };
     }
+
+    private record RegionSource(String name, SubRegionPlacement placement,
+                                fi.dy.masa.litematica.schematic.container.LitematicaBlockStateContainer container) {}
 
     private void applyComparison(ChunkPos pos, ChunkComparison result)
     {
@@ -700,15 +726,48 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
         };
     }
 
+    /**
+     * Keeps a chunk provider session open while chunks remain. A provider error used to stop the whole
+     * verification (also for chunks the player loads later); now the session is reopened with a backoff, and
+     * the reason is shown in the info HUD while far chunks can only be verified by loading them.
+     */
+    private void updateRemote()
+    {
+        String before = this.remoteStatus;
+        if (this.remote != null && this.remote.failed())
+        {
+            String error = this.remote.error();
+            this.remote.close();
+            this.remote = null;
+            if (this.worldClient != this.mc.level) return;
+            this.remoteFailures++;
+            boolean permanent = error != null && error.contains("permission denied");
+            this.remoteStatus = error != null ? error : "session closed";
+            this.remoteRetryAt = permanent || this.remoteFailures >= MAX_REMOTE_RETRIES ? Long.MAX_VALUE :
+                                 System.nanoTime() + this.remoteFailures * 5_000_000_000L;
+        }
+        if (this.remote == null && this.worldClient == this.mc.level && this.remoteRetryAt != Long.MAX_VALUE &&
+            System.nanoTime() >= this.remoteRetryAt)
+        {
+            if (fi.dy.masa.litematica.network.RemoteChunkSession.available())
+            {
+                this.remote = new fi.dy.masa.litematica.network.RemoteChunkSession(false, true);
+                this.remoteStatus = null;
+            }
+            else this.remoteStatus = StringUtils.translate("litematica.message.verifier.provider_missing");
+        }
+        if (!Objects.equals(before, this.remoteStatus)) this.updateRequiredChunksStringList();
+    }
+
     private boolean verifyChunks(ProfilerFiller profiler)
     {
         profiler.push("verify_chunks");
         try {
         long start = System.nanoTime();
         long budget = Configs.Generic.SCAN_BUDGET_MS.getIntegerValue() * 1_000_000L;
-        if (this.remote != null && this.remote.failed()) this.stopVerification();
         if (this.verificationActive)
         {
+            this.updateRemote();
             boolean checked = false;
             for (var entry : List.copyOf(this.scanJobs.entrySet()))
             {
@@ -727,7 +786,7 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
                 ChunkAccess actual = null;
                 if (WorldUtils.isClientChunkLoaded(this.worldClient, pos.x(), pos.z()))
                     actual = this.worldClient.getChunk(pos.x(), pos.z());
-                else if (this.remote != null && this.remote.ensure(pos, 0)) actual = this.remote.snapshot(pos).chunk();
+                else if (this.remote != null && this.remote.ensure(pos, 0)) { actual = this.remote.snapshot(pos).chunk(); this.remoteFailures = 0; }
                 if (actual != null)
                 {
                     var compare = this.prepareComparison(pos, actual, true);
@@ -1076,6 +1135,9 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
     public void updateRequiredChunksStringList()
     {
         this.updateInfoHudLinesPendingChunks(this.requiredChunks);
+        if (this.remoteStatus != null && !this.infoHudLines.isEmpty())
+            this.infoHudLines.add(1, GuiBase.TXT_GOLD + StringUtils.translate("litematica.message.verifier.provider_unavailable",
+                                  this.remoteStatus) + GuiBase.TXT_RST);
     }
 
     /**

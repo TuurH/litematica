@@ -43,7 +43,12 @@ public final class ChunkProviderServer implements ModInitializer {
     private int workers = 4;
     private int compressionLevel = 1;
     private int captureBudgetMs = 8;
-    private int sendMiBPerTick = 8;
+    /** Total upload for all players together. Chunk replies share the server's uplink with normal game traffic. */
+    private int sendKiBPerSecond = 1024;
+    private long sendTokens;
+    private int sendRotation;
+    /** Smallest reply fragment; a chunk is still sent in at most 16 parts, as every client accepts. */
+    private static final int MIN_PART = 32 * 1024;
     private long bufferedBytes;
     private final java.util.concurrent.atomic.AtomicLong compressorBytes = new java.util.concurrent.atomic.AtomicLong();
     private long maxBufferedBytes = 64L * 1024 * 1024;
@@ -78,14 +83,20 @@ public final class ChunkProviderServer implements ModInitializer {
                 config.getProperty("maxConcurrentChunks", "4").equals("4") && config.getProperty("snapshotsPerTick", "1").equals("1")) {
                 config.setProperty("maxConcurrentChunks", "128"); config.setProperty("snapshotsPerTick", "16");
             }
-            config.setProperty("configVersion", "2");
+            int version = integer(config, "configVersion", 1, 1, 99);
+            if (version < 3) {
+                // v2 had sendMiBPerTick=8 (160 MiB/s, effectively unlimited) and fast-but-large compression.
+                config.remove("sendMiBPerTick");
+                if (config.getProperty("compressionLevel", "1").equals("1")) config.setProperty("compressionLevel", "6");
+            }
+            config.setProperty("configVersion", "3");
             permissionLevel = integer(config, "permissionLevel", 2, 0, 4);
             maxConcurrent = integer(config, "maxConcurrentChunks", 128, 1, 512);
             perPlayer = integer(config, "maxChunksPerPlayer", 32, 1, 128);
             workers = integer(config, "compressionThreads", 4, 1, 16);
-            compressionLevel = integer(config, "compressionLevel", 1, 0, 9);
+            compressionLevel = integer(config, "compressionLevel", 6, 0, 9);
             captureBudgetMs = integer(config, "captureBudgetMs", 8, 1, 45);
-            sendMiBPerTick = integer(config, "sendMiBPerTick", 8, 0, 128);
+            sendKiBPerSecond = integer(config, "sendKiBPerSecond", 1024, 0, 1048576);
             maxBufferedBytes = integer(config, "maxBufferedMiB", 64, 32, 512) * 1024L * 1024;
             chunksPerTick = integer(config, "snapshotsPerTick", 16, 1, 128);
             config.setProperty("permissionLevel", "" + permissionLevel);
@@ -95,10 +106,11 @@ public final class ChunkProviderServer implements ModInitializer {
             config.setProperty("compressionThreads", "" + workers);
             config.setProperty("compressionLevel", "" + compressionLevel);
             config.setProperty("captureBudgetMs", "" + captureBudgetMs);
-            config.setProperty("sendMiBPerTick", "" + sendMiBPerTick);
+            config.setProperty("sendKiBPerSecond", "" + sendKiBPerSecond);
             config.setProperty("maxBufferedMiB", "" + (maxBufferedBytes / (1024 * 1024)));
             try (Writer w = Files.newBufferedWriter(path)) {
-                config.store(w, "Restart to apply. permissionLevel=0 permits all players; default 2 requires game-master permission.");
+                config.store(w, "Restart to apply. permissionLevel=0 permits all players; default 2 requires game-master permission.\n" +
+                    "sendKiBPerSecond is the total chunk upload for all players together (0 = only limited by each connection).");
             }
         } catch (IOException | IllegalArgumentException e) { LOG.warn("Cannot read chunk provider config; using defaults", e); }
     }
@@ -152,12 +164,13 @@ public final class ChunkProviderServer implements ModInitializer {
     private void tick(MinecraftServer server) {
         int captured = 0;
         long start = System.nanoTime();
-        long sentBytes = 0;
-        long sendLimit = sendMiBPerTick == 0 ? Long.MAX_VALUE : sendMiBPerTick * 1024L * 1024;
+        List<Map.Entry<Key, Pending>> ready = new ArrayList<>();
         for (Key key : List.copyOf(pending.keySet())) {
             Pending p = pending.get(key);
             if (p == null) continue;
-            if (p.player.level() != p.lease.level || System.nanoTime() - p.started > 55_000_000_000L) {
+            // The timeout covers loading and capture only: a captured chunk waiting for its share of the upload
+            // limit is still progressing, and the client restarts its own timeout with every fragment.
+            if (p.player.level() != p.lease.level || (p.encoded == null && System.nanoTime() - p.started > 55_000_000_000L)) {
                 error(p.player, p.request, "Chunk request timed out or dimension changed"); remove(key); continue;
             }
             try {
@@ -185,21 +198,53 @@ public final class ChunkProviderServer implements ModInitializer {
                 if (!p.accountedCompressed) {
                     bufferedBytes += compressed.length - p.buffered;
                     p.buffered = compressed.length; p.accountedCompressed = true;
+                    p.compressed = compressed;
                 }
-                int total = (compressed.length + ProviderProtocol.MAX_PART - 1) / ProviderProtocol.MAX_PART;
-                while (p.part < total && sentBytes < sendLimit) {
-                    int from = p.part * ProviderProtocol.MAX_PART;
-                    int to = Math.min(from + ProviderProtocol.MAX_PART, compressed.length);
-                    ServerPlayNetworking.send(p.player, new Reply(p.request.session(), p.request.sequence(), p.request.x(), p.request.z(),
-                        p.part++, total, "", Arrays.copyOfRange(compressed, from, to)));
-                    sentBytes += to - from;
-                }
-                if (p.part == total) remove(key);
+                ready.add(Map.entry(key, p));
             } catch (Exception e) {
                 error(p.player, p.request, "Chunk snapshot failed: " + e.getMessage());
                 LOG.warn("Snapshot failed for {}", p.lease.pos, e); remove(key);
             }
         }
+        send(ready);
+    }
+
+    /**
+     * Sends reply fragments round-robin over all ready chunks (so players share the upload fairly), within
+     * {@code sendKiBPerSecond} for the whole server, and only while a player's connection is writable. Queuing
+     * whole chunks regardless of the link speed saturated the uplink and lagged everyone, including the
+     * requesting player's own game packets.
+     */
+    private void send(List<Map.Entry<Key, Pending>> ready) {
+        long perTick = sendKiBPerSecond == 0 ? Integer.MAX_VALUE : Math.max(1, sendKiBPerSecond * 1024L / 20);
+        sendTokens = Math.min(sendTokens + perTick, Math.max(perTick * 5, ProviderProtocol.MAX_PART));
+        if (ready.isEmpty()) { sendTokens = Math.min(sendTokens, perTick); return; }
+        int rotation = Math.floorMod(sendRotation++, ready.size());
+        Collections.rotate(ready, -rotation);
+        boolean progress = true;
+        while (progress && sendTokens > 0) {
+            progress = false;
+            for (var entry : ready) {
+                Pending p = entry.getValue();
+                if (p.compressed == null || sendTokens <= 0) continue;
+                if (!writable(p.player)) continue;
+                byte[] compressed = p.compressed;
+                int partSize = Math.min(ProviderProtocol.MAX_PART, Math.max(MIN_PART, (compressed.length + 15) / 16));
+                int total = Math.max(1, (compressed.length + partSize - 1) / partSize);
+                int from = p.part * partSize;
+                int to = Math.min(from + partSize, compressed.length);
+                ServerPlayNetworking.send(p.player, new Reply(p.request.session(), p.request.sequence(), p.request.x(), p.request.z(),
+                    p.part++, total, "", Arrays.copyOfRange(compressed, from, to)));
+                sendTokens -= to - from;
+                progress = true;
+                if (p.part >= total) { p.compressed = null; remove(entry.getKey()); }
+            }
+        }
+    }
+
+    private static boolean writable(ServerPlayer player) {
+        var channel = player.connection.connection.channel;
+        return channel == null || channel.isWritable();
     }
 
     private static byte[] encode(ServerLevel level, ChunkAccess chunk, boolean includeEntities, boolean blocksOnly) throws IOException {
@@ -270,7 +315,7 @@ public final class ChunkProviderServer implements ModInitializer {
         final ServerPlayer player; final Request request; final Lease lease;
         final CompletableFuture<ChunkResult<ChunkAccess>> future; final long started;
         CompletableFuture<byte[]> encoded;
-        boolean leased = true; boolean accountedCompressed;
+        boolean leased = true; boolean accountedCompressed; byte[] compressed;
         int buffered; int part;
         Pending(ServerPlayer player, Request request, Lease lease, CompletableFuture<ChunkResult<ChunkAccess>> future, long started) {
             this.player = player; this.request = request; this.lease = lease; this.future = future; this.started = started;

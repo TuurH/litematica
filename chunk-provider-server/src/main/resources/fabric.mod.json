@@ -6,6 +6,7 @@
   "description": "On-demand chunk snapshots for Litematica verification and schematic capture.",
   "environment": "*",
   "entrypoints": {"main": ["be.tuur.litematica.provider.server.ChunkProviderServer"]},
+  "accessWidener": "litematica_chunk_provider.accesswidener",
   "license": "LGPL-3.0-only",
   "depends": {"minecraft": ">=26.3 <26.4", "java": ">=25", "fabricloader": ">=0.19.5", "fabric-api": "*"}
 }

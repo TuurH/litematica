@@ -1219,6 +1219,8 @@
   "litematica.gui.button.schematic_verifier.refresh_loaded": "Geladen chunks vernieuwen",
   "litematica.message.verifier_start_before_refresh": "Selecteer een plaatsing en start de verifier voordat je geladen chunks vernieuwt.",
   "litematica.message.chunk_provider_error": "Chunkprovider: %s",
+  "litematica.message.verifier.provider_unavailable": "Verre chunks: %s - laad de resterende chunks om ze te controleren",
+  "litematica.message.verifier.provider_missing": "de chunkprovider is niet geïnstalleerd op deze server",
   "litematica.config.generic.name.chunkProviderRequestWindow": "Gelijktijdige chunkaanvragen",
   "litematica.config.generic.comment.chunkProviderRequestWindow": "Maximum aantal gelijktijdige chunkaanvragen. De server kan dit beperken. Start daarna een nieuwe scan.",
   "litematica.config.generic.name.chunkProviderWorkers": "Threads voor chunkprovider en verifier",

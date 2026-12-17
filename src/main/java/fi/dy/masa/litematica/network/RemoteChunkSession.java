@@ -55,7 +55,7 @@ public final class RemoteChunkSession implements AutoCloseable {
     private int peakInFlight;
     private long receivedBytes;
     private static class PendingRead {
-        final ChunkPos pos; final long started = System.nanoTime();
+        final ChunkPos pos; long started = System.nanoTime();
         BoundedTransfer.Assembly assembly = new BoundedTransfer.Assembly();
         CompletableFuture<byte[]> inflated; byte[] compressed; int bytes;
         PendingRead(ChunkPos pos) { this.pos = pos; }
@@ -64,6 +64,7 @@ public final class RemoteChunkSession implements AutoCloseable {
     public long receivedBytes() { return receivedBytes; }
     private boolean closed;
     private boolean failed;
+    private String error;
 
     public record Snapshot(ChunkSchematic chunk, List<SavedTick<net.minecraft.world.level.block.Block>> blocks,
         List<SavedTick<net.minecraft.world.level.material.Fluid>> fluids) {}
@@ -96,6 +97,8 @@ public final class RemoteChunkSession implements AutoCloseable {
     public RemoteChunkSession(boolean entities, boolean blocksOnly) {
         this.entities = entities; this.blocksOnly = blocksOnly; SESSIONS.put(id, this);
     }
+    /** The provider error that ended this session, or null. */
+    public String error() { return error; }
     public boolean failed() { return failed || closed || source != Minecraft.getInstance().level; }
     public WorldSchematic world() { return world; }
     public Snapshot snapshot(ChunkPos pos) { return snapshots.get(pos); }
@@ -156,6 +159,7 @@ public final class RemoteChunkSession implements AutoCloseable {
         try {
             if (p.inflated != null) throw new IOException("Duplicate snapshot after completion");
             bufferedBytes += r.bytes().length; p.bytes += r.bytes().length; receivedBytes += r.bytes().length;
+            p.started = System.nanoTime();
             if (bufferedBytes > 64L * 1024 * 1024) throw new IOException("Chunk receive buffer exceeded 64 MiB; lower the request window");
             byte[] compressed = p.assembly.add(r.part(), r.total(), r.bytes());
             if (compressed == null) return;
@@ -178,7 +182,7 @@ public final class RemoteChunkSession implements AutoCloseable {
         long start = System.nanoTime();
         for (var entry : List.copyOf(reads.entrySet())) {
             PendingRead p = entry.getValue();
-            if (System.nanoTime() - p.started > 60_000_000_000L) { fail("Chunk provider timed out; retry the operation"); return; }
+            if (p.inflated == null && System.nanoTime() - p.started > 60_000_000_000L) { fail("Chunk provider timed out; retry the operation"); return; }
             startInflation(p);
             if (p.inflated == null || !p.inflated.isDone()) continue;
             try {
@@ -247,7 +251,7 @@ public final class RemoteChunkSession implements AutoCloseable {
         return ticks;
     }
     private void fail(String error) {
-        failed = true;
+        failed = true; this.error = error;
         InfoUtils.showGuiOrInGameMessage(MessageType.ERROR, "litematica.message.chunk_provider_error", error);
         close();
     }

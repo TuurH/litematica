@@ -8,8 +8,8 @@ plus an independent server companion. Both use the upstream LGPLv3 license.
 
 | Location | Install |
 | --- | --- |
-| Client | Replace the existing Litematica jar with `litematica-fabric-26.3-CLIENT-0.29.2+chunkprovider.4.jar`. Keep MaLiLib 0.30.3 or compatible 0.30.x. Install Fabric API 0.166.2+26.3. |
-| Server | Add `litematica-chunk-provider-SERVER-1.1.0+26.3.jar` and Fabric API 0.166.2+26.3 to `mods`, then restart. The server does not need Litematica or MaLiLib. |
+| Client | Replace the existing Litematica jar with `litematica-fabric-26.3-CLIENT-0.29.2+chunkprovider.6.jar`. Keep MaLiLib 0.30.3 or compatible 0.30.x. Install Fabric API 0.166.2+26.3. |
+| Server | Add `litematica-chunk-provider-SERVER-1.2.0+26.3.jar` and Fabric API 0.166.2+26.3 to `mods`, then restart. The server does not need Litematica or MaLiLib. |
 
 Minecraft 26.3, Fabric Loader 0.19.5 and Java 25 are the build/test targets.
 Only keep one Litematica jar on the client. The companion is optional on clients;
@@ -46,15 +46,15 @@ Refresh replaces each chunk's results and counters, rather than accumulating the
 First launch creates `config/litematica-chunk-provider.properties`:
 
 ```properties
-configVersion=2
+configVersion=3
 permissionLevel=2
 maxConcurrentChunks=128
 maxChunksPerPlayer=32
 snapshotsPerTick=16
 compressionThreads=4
-compressionLevel=1
+compressionLevel=6
 captureBudgetMs=8
-sendMiBPerTick=8
+sendKiBPerSecond=1024
 maxBufferedMiB=64
 ```
 
@@ -73,7 +73,8 @@ cancellation, timeout, dimension change, disconnect or server shutdown.
   into the live client cache. Visible-only capture keeps a neighboring-chunk halo.
 - A transfer is limited to 8 MiB compressed and 32 MiB expanded per chunk. An
   oversized or malformed chunk aborts with a visible error; it is never saved as
-  an empty chunk. Remote errors pause verification so it can be resumed.
+  an empty chunk. After a remote error the verifier keeps verifying loaded chunks and reopens the provider
+  session with a backoff (not after "permission denied"); the info HUD says why far chunks are waiting.
 - Captures and full refreshes observe chunks as they are processed; they are not
   an atomic snapshot of the entire world. Distant snapshots do not subscribe to
   ongoing block updates. Use Full refresh to update distant results.
@@ -119,13 +120,14 @@ Litematica → Configuration → Generic:
 | `schematicScanBudgetMs` | 8 | 1–45 | Time per tick for each scan/decode stage, checked between chunks. |
 
 Server options use `config/litematica-chunk-provider.properties`, shown above.
-`sendMiBPerTick=0` removes the artificial transfer cap. At 20 TPS the default cap
-of 8 MiB per tick permits approximately 160 MiB/s of compressed snapshot data,
-so CPU, chunk loading or storage may become the limit before a gigabit connection.
+`sendKiBPerSecond` is the upload for chunk snapshots of all players together (default 1024 KiB/s,
+about 8 Mbit/s); `0` leaves only each player's connection as the limit. Chunks are sent in fragments,
+round-robin over everyone waiting, and only while the player's connection has room, so game packets
+are never stuck behind snapshot data.
 Increasing the request window can hide network latency. Increasing capture and
 scan budgets trades server tick time and client frame time for throughput.
-Compression level 1 favors speed; 0 sends larger gzip streams; higher levels spend
-more CPU to reduce traffic. Minecraft's own chunk loading/generation already uses
+Compression level 6 (default since server 1.2.0) roughly halves traffic compared to 1 for a little
+more server CPU; 0 sends larger gzip streams. Minecraft's own chunk loading/generation already uses
 its engine's scheduling; this mod does not access mutable worlds from workers.
 
 Live chunk reads, schematic placement transforms, block-entity/entity serialization,
@@ -184,3 +186,22 @@ Verifier rendering and the upstream line-width default are unchanged. Set Visual
 - Building that list selects the nearest positions with a bounded heap instead of sorting every selected
   position twice, and rebuilds are rate-limited by their own cost (at least 50 ms, at most 2 s apart), so
   huge selections no longer stall the client on every block change.
+
+## chunkprovider.5
+
+- Schematic rendering meshes large chunk columns over several frames within Generic →
+  `schematicRenderBudgetMs` (default 4) instead of building whole columns in one frame. Large placements
+  with many unplaced blocks no longer drop the game to a few frames per second.
+- The verifier works on disabled placements, and selected mismatch highlights survive rechecks.
+
+## chunkprovider.6 / server 1.2.0
+
+- Server: snapshot upload is limited by `sendKiBPerSecond` (replaces `sendMiBPerTick`, which was effectively
+  unlimited and filled the server's uplink, lagging every player). Sends are fair between players and wait
+  for the connection to have room. Existing configs are migrated; `compressionLevel=1` becomes 6.
+  The protocol is unchanged: the 1.2.0 server works with chunkprovider.3 and newer clients and vice versa.
+- Verifier: the expected blocks of each chunk are built on the comparison workers instead of the client
+  thread, which was the bottleneck for remote verification of large schematics.
+- Verifier: a provider error no longer stops the verification. The session is reopened with a backoff,
+  timeouts count from the last received fragment, and the info HUD shows why far chunks are waiting
+  (server mod missing, permission denied, or the last error).

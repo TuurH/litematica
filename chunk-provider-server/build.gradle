@@ -1,13 +1,16 @@
 plugins {
     id 'net.fabricmc.fabric-loom'
 }
-version = '1.1.0+26.3'
+version = '1.2.0+26.3'
 group = 'be.tuur.litematica'
 base.archivesName = 'litematica-chunk-provider-SERVER'
 dependencies {
     minecraft "com.mojang:minecraft:${rootProject.minecraft_version}"
     implementation "net.fabricmc:fabric-loader:${rootProject.fabric_loader_version}"
     implementation "net.fabricmc.fabric-api:fabric-api:${rootProject.fabric_api_version}"
+}
+loom {
+    accessWidenerPath = file('src/main/resources/litematica_chunk_provider.accesswidener')
 }
 sourceSets.main.java.srcDir '../chunk-provider-common/src/main/java'
 java {
