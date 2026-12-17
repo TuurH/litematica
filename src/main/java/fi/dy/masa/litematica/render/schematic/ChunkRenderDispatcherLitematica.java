@@ -27,6 +27,7 @@ public class ChunkRenderDispatcherLitematica
     private final Queue<PendingUpload> queueChunkUploads;
 	private final Queue<ChunkRenderDispatcherBuffers> freeBufferPacks;
     private final ChunkRenderWorkerLitematica renderWorker;
+    @javax.annotation.Nullable private ChunkRenderWorkerLitematica.ActiveRebuild activeRebuild;
     private Vec3 cameraPos;
 
 	protected ChunkRenderDispatcherLitematica()
@@ -65,28 +66,57 @@ public class ChunkRenderDispatcherLitematica
 	    return String.format("pC: %03d, aB: %1d", this.queueChunkUpdates.size(), this.freeBufferPacks.size());
     }
 
+    /**
+     * Builds and uploads queued chunk meshes. Meshing is limited to {@code schematicRenderBudgetMs} per frame
+     * (even with renderThreadNoTimeout); a chunk column that needs more is continued on the next frame.
+     */
     protected boolean runChunkUploads(long finishTimeNano)
     {
         boolean ranTasks = false;
-        //LOGGER.warn("[Dispatch] runChunkUploads() - queueChunkUpdates({}) // queueChunkUploads({})", this.queueChunkUpdates.size(), this.queueChunkUploads.size());
-//        profiler.push("run_chunk_uploads");
+        long now = System.nanoTime();
+        long meshDeadline = finishTimeNano == 0L ? now :
+                            Math.min(finishTimeNano, now + Configs.Generic.RENDER_BUDGET_MS.getIntegerValue() * 1_000_000L);
 
         while (true)
         {
             boolean processedTask = false;
+            boolean budgetLeft = true;
 
-            ChunkRenderTaskSchematic generator = this.queueChunkUpdates.poll();
-
-            if (generator != null)
+            if (this.activeRebuild != null)
             {
                 try
                 {
-                    this.renderWorker.processTask(generator);
-                    processedTask = true;
+                    if (this.renderWorker.continueRebuild(this.activeRebuild, meshDeadline))
+                    {
+                        this.activeRebuild = null;
+                        processedTask = true;
+                    }
+                    else
+                    {
+                        budgetLeft = false;
+                    }
                 }
-                catch (InterruptedException e)
+                catch (InterruptedException | RuntimeException e)
                 {
-                    LOGGER.warn("runChunkUploads(): Process Interrupted; error message: [{}]", e.getLocalizedMessage());
+                    LOGGER.warn("runChunkUploads(): chunk rebuild failed: [{}]", e.toString());
+                    this.cancelActiveRebuild();
+                }
+            }
+            else
+            {
+                ChunkRenderTaskSchematic generator = this.queueChunkUpdates.poll();
+
+                if (generator != null)
+                {
+                    try
+                    {
+                        this.activeRebuild = this.renderWorker.startTask(generator);
+                        processedTask = true;
+                    }
+                    catch (InterruptedException | RuntimeException e)
+                    {
+                        LOGGER.warn("runChunkUploads(): Process Interrupted; error message: [{}]", e.getLocalizedMessage());
+                    }
                 }
             }
 
@@ -94,7 +124,6 @@ public class ChunkRenderDispatcherLitematica
             {
                 if (!this.queueChunkUploads.isEmpty())
                 {
-//                    (this.queueChunkUploads.poll()).uploadTask.run();
                     PendingUpload upload = this.queueChunkUploads.poll();
 
                     if (upload != null)
@@ -107,14 +136,34 @@ public class ChunkRenderDispatcherLitematica
                 }
             }
 
-            if (finishTimeNano == 0L || processedTask == false || finishTimeNano < System.nanoTime())
+            now = System.nanoTime();
+
+            if (finishTimeNano == 0L || processedTask == false || budgetLeft == false ||
+                finishTimeNano < now || meshDeadline < now)
             {
                 break;
             }
         }
 
-//        profiler.pop();
         return ranTasks;
+    }
+
+    private void cancelActiveRebuild()
+    {
+        ChunkRenderWorkerLitematica.ActiveRebuild active = this.activeRebuild;
+        this.activeRebuild = null;
+
+        if (active != null)
+        {
+            active.task().finish();
+            this.freeBufferPack(active.pack());
+        }
+    }
+
+    /** True while a chunk column is being meshed over several frames. */
+    protected boolean isRebuilding(ChunkRendererSchematicVbo renderer)
+    {
+        return this.activeRebuild != null && this.activeRebuild.state().renderer() == renderer;
     }
 
     protected boolean updateChunkLater(ChunkRendererSchematicVbo renderChunk)
@@ -454,6 +503,8 @@ public class ChunkRenderDispatcherLitematica
 
     protected void clearChunkUpdates()
     {
+        this.cancelActiveRebuild();
+
         while (this.queueChunkUpdates.isEmpty() == false)
         {
             ChunkRenderTaskSchematic generator = this.queueChunkUpdates.poll();
@@ -467,7 +518,7 @@ public class ChunkRenderDispatcherLitematica
 
     public boolean hasChunkUpdates()
     {
-        return this.queueChunkUpdates.isEmpty() && this.queueChunkUploads.isEmpty();
+        return this.queueChunkUpdates.isEmpty() && this.queueChunkUploads.isEmpty() && this.activeRebuild == null;
     }
 
     protected void stopWorkerThreads()

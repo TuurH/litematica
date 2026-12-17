@@ -1224,5 +1224,7 @@
   "litematica.config.generic.name.chunkProviderWorkers": "Threads voor chunkprovider en verifier",
   "litematica.config.generic.comment.chunkProviderWorkers": "Werkthreads voor blokvergelijkingen en decompressie. Start na wijzigen een nieuwe scan.",
   "litematica.config.generic.name.schematicScanBudgetMs": "Tijdsbudget voor scans (ms)",
-  "litematica.config.generic.comment.schematicScanBudgetMs": "Tijdsbudget per tick per scan-/decodeerstap. Een hoger budget kan de FPS verlagen."
+  "litematica.config.generic.comment.schematicScanBudgetMs": "Tijdsbudget per tick per scan-/decodeerstap. Een hoger budget kan de FPS verlagen.",
+  "litematica.config.generic.name.schematicRenderBudgetMs": "Tijdsbudget voor schematic-rendering (ms)",
+  "litematica.config.generic.comment.schematicRenderBudgetMs": "Tijd per frame op de render-thread voor het opbouwen van schematic-chunkmeshes.\nEen grote chunk wordt over meerdere frames opgebouwd; de oude mesh blijft zichtbaar\ntot de nieuwe klaar is. Hogere waarden updaten sneller maar verlagen de FPS."
 }

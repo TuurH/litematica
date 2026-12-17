@@ -527,26 +527,10 @@ public class WorldRendererSchematic implements IWorldSchematicRenderer
             if (chunkRendererTmp.needsUpdate() || set.contains(chunkRendererTmp))
             {
                 this.needsUpdate = true;
-                BlockPos pos = chunkRendererTmp.getOrigin().offset(8, 8, 8);
-                boolean isNear = pos.distSqr(viewPos) < 1024.0D;
 
-                if (!chunkRendererTmp.needsImmediateUpdate() && !isNear)
-                {
-//                    LOGGER.warn("[WorldRenderer] setupTerrain --> Update Later @ cp: {}", chunkRendererTmp.getChunkPos().toString());
-                    this.chunksToUpdate.add(chunkRendererTmp);
-                }
-                else
-                {
-                    //if (GuiBase.isCtrlDown()) System.out.printf("====== update now\n");
-//                    LOGGER.warn("[WorldRenderer] setupTerrain --> Update Now @ cp: {}", chunkRendererTmp.getChunkPos().toString());
-                    profiler.push("update_now");
-                    this.profiler = profiler;
-
-                    this.renderDispatcher.updateChunkNow(chunkRendererTmp);
-                    chunkRendererTmp.clearNeedsUpdate();
-
-                    profiler.pop();
-                }
+                // Rebuilds always go through the budgeted queue (nearest first). Rebuilding near or
+                // "immediate" columns synchronously here stalled the frame for a full column rebuild.
+                this.chunksToUpdate.add(chunkRendererTmp);
             }
         }
 
@@ -585,17 +569,16 @@ public class WorldRendererSchematic implements IWorldSchematicRenderer
             while (iterator.hasNext())
             {
                 ChunkRendererSchematicVbo renderChunk = iterator.next();
-                boolean flag;
-                boolean immediate = renderChunk.needsImmediateUpdate();
 
-                if (immediate)
+                // Don't cancel a column that is being meshed over several frames: changes that keep
+                // coming in (mining, fluids, other players) would restart it forever. It stays dirty
+                // and is queued again once the current rebuild is done.
+                if (this.renderDispatcher.isRebuilding(renderChunk))
                 {
-                    flag = this.renderDispatcher.updateChunkNow(renderChunk);
+                    continue;
                 }
-                else
-                {
-                    flag = this.renderDispatcher.updateChunkLater(renderChunk);
-                }
+
+                boolean flag = this.renderDispatcher.updateChunkLater(renderChunk);
 
                 if (!flag)
                 {

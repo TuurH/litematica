@@ -331,11 +331,70 @@ public class ChunkRendererSchematicVbo implements AutoCloseable
 		this.profiler = null;
 	}
 
+	/**
+	 * State of a chunk column rebuild that is meshed over several frames. A large schematic column can hold
+	 * tens of thousands of blocks; meshing it in one go stalls the render thread for hundreds of milliseconds.
+	 * The previous mesh stays on screen until {@link #finishRebuild} publishes the new one.
+	 */
+	protected final class RebuildState
+	{
+		final ChunkRenderTaskSchematic task;
+		final ChunkRenderDispatcherBuffers pack;
+		final ChunkRenderDataSchematic data;
+		final ChunkMeshDataSchematic chunkMeshData;
+		final EnumSet<OverlayRenderType> overlays = EnumSet.noneOf(OverlayRenderType.class);
+		final List<IntBoundingBox> boxes = new ArrayList<>();
+		final boolean meshing;
+		int boxIndex;
+		@Nullable Iterator<BlockPos> positions;
+		BlockModelRendererSchematic blockRenderer;
+		FluidModelRendererSchematic fluidRenderer;
+		VisGraph visGraph;
+		IBlockOutputSchematic blockOutput;
+		float camX, camY, camZ;
+		int bottomY;
+
+		private RebuildState(ChunkRenderTaskSchematic task, ChunkRenderDispatcherBuffers pack, ChunkRenderDataSchematic data,
+		                     ChunkMeshDataSchematic chunkMeshData, boolean meshing)
+		{
+			this.task = task;
+			this.pack = pack;
+			this.data = data;
+			this.chunkMeshData = chunkMeshData;
+			this.meshing = meshing;
+		}
+
+		ChunkRendererSchematicVbo renderer()
+		{
+			return ChunkRendererSchematicVbo.this;
+		}
+	}
+
+	/** Overlay types written by the rebuild in progress; published to {@link #existingOverlays} when it finishes. */
+	@Nullable private EnumSet<OverlayRenderType> buildingOverlays;
+
+	protected boolean isRebuildInProgress()
+	{
+		ChunkRenderTaskSchematic task = this.compileTask;
+		return task != null && task.getType() == ChunkRenderTaskSchematic.Type.REBUILD_CHUNK &&
+		       task.getStatus() == ChunkRenderTaskSchematic.Status.COMPILING;
+	}
+
+	/** Rebuilds the whole column at once (used when a time budget doesn't apply). */
 	protected void rebuildChunk(ChunkRenderTaskSchematic task, ChunkRenderDispatcherBuffers pack)
 	{
-//        LOGGER.warn("[VBO] rebuildChunk() pos [{}]", this.position.toShortString());
-//        this.profiler = profiler;
-		this.getProfiler().push("rebuild_chunk");
+		RebuildState state = this.startRebuild(task, pack);
+
+		if (state != null)
+		{
+			this.continueRebuild(state, Long.MAX_VALUE);
+			this.finishRebuild(state);
+		}
+	}
+
+	@Nullable
+	protected RebuildState startRebuild(ChunkRenderTaskSchematic task, ChunkRenderDispatcherBuffers pack)
+	{
 		ChunkRenderDataSchematic data = new ChunkRenderDataSchematic();
 		task.getLock().lock();
 
@@ -343,7 +402,7 @@ public class ChunkRendererSchematicVbo implements AutoCloseable
 		{
 			if (task.getStatus() != ChunkRenderTaskSchematic.Status.COMPILING)
 			{
-				return;
+				return null;
 			}
 
 			if (task.getChunkRenderData() != null)
@@ -372,9 +431,8 @@ public class ChunkRendererSchematicVbo implements AutoCloseable
 
 		chunkMeshData.clearTileCache();
 
-		this.existingOverlays.clear();
-		this.hasOverlay = false;
-		this.getProfiler().popPush("rebuild_chunk_start");
+		List<IntBoundingBox> boxes = new ArrayList<>();
+		boolean meshing = false;
 
 		synchronized (this.boxes)
 		{
@@ -389,125 +447,189 @@ public class ChunkRendererSchematicVbo implements AutoCloseable
 				(!this.schematicWorldView.isEmpty() || !this.clientWorldView.isEmpty()) &&
 				range.intersectsBox(minX, minY, minZ, maxX, maxY, maxZ))
 			{
-				++schematicRenderChunksUpdated;
-
-				Vec3 cameraPos = task.getCameraPosSupplier().get();
-				float x = (float) cameraPos.x - this.position.getX();
-				float y = (float) cameraPos.y - this.position.getY();
-				float z = (float) cameraPos.z - this.position.getZ();
-				int bottomY = this.position.getY();
-
-				this.getProfiler().popPush("rebuild_chunk_boxes");
-				IBlockOutputSchematic blockOutput = (bx, by, bz, quad, inst) ->
-				{
-					boolean translucent = Configs.Visuals.RENDER_BLOCKS_AS_TRANSLUCENT.getBooleanValue();
-					ChunkSectionLayer layer = translucent ? ChunkSectionLayer.TRANSLUCENT : quad.materialInfo().layer();
-//					LOGGER.error("blockOutput: layer: {}", layer.label());
-					BufferBuilder builder = this.preRenderBlocks(pack, layer);
-
-					if (!data.isBlockLayerStarted(layer))
-					{
-						data.setBlockLayerStarted(layer);
-					}
-
-//                    if (translucent)
-//                    {
-//                        // Force as Translucent.
-//                        final BakedQuad.MaterialInfo mat = quad.materialInfo();
-//                        final BakedQuad.MaterialInfo newMat = new BakedQuad.MaterialInfo(mat.sprite(), layer, Sheets.translucentBlockItemSheet(), mat.tintIndex(), mat.shade(), mat.lightEmission());
-//                        final BakedQuad newQuad = new BakedQuad(
-//                                quad.position0(), quad.position1(), quad.position2(), quad.position3(),
-//                                quad.packedUV0(), quad.packedUV1(), quad.packedUV2(), quad.packedUV3(),
-//                                quad.direction(), newMat);
-//
-//                        builder.putBlockBakedQuad(bx, by, bz, newQuad, inst);
-//                    }
-//                    else
-//                    {
-//                        builder.putBlockBakedQuad(bx, by, bz, quad, inst);
-//                    }
-
-					builder.putBlockBakedQuad(bx, by, bz, quad, inst);
-				};
-				VisGraph visGraph = new VisGraph();
-				BlockModelRendererSchematic blockRenderer = new BlockModelRendererSchematic();
-				FluidModelRendererSchematic fluidRenderer = new FluidModelRendererSchematic(BlockModelCacheSchematic.INSTANCE.fluidStateModelSet());
-
-				blockRenderer.toggleAO(true);
-				blockRenderer.toggleCulling(true);
-				blockRenderer.reload();
-				blockRenderer.enableCache();
+				meshing = true;
 
 				for (IntBoundingBox box : this.boxes)
 				{
-					box = range.getClampedRenderBoundingBox(box);
-
 					// The rendered layer(s) don't intersect this sub-volume
-					if (box == null)
-					{
-						continue;
-					}
+					IntBoundingBox clamped = range.getClampedRenderBoundingBox(box);
 
-					BlockPos posFrom = new BlockPos(box.minX(), box.minY(), box.minZ());
-					BlockPos posTo = new BlockPos(box.maxX(), box.maxY(), box.maxZ());
-
-					for (BlockPos posMutable : BlockPos.MutableBlockPos.betweenClosed(posFrom, posTo))
+					if (clamped != null)
 					{
-						// Fluid models and the overlay use the VertexConsumer#vertex(x, y, z) method.
-						// Fluid rendering and the overlay do not use the MatrixStack.
-						// Block models use the VertexConsumer#quad() method, and they use the MatrixStack.
-						Vec3 offset = new Vec3(posMutable.getX() & 0xF, posMutable.getY() - bottomY, posMutable.getZ() & 0xF);
-						this.renderBlocksAndOverlay(blockRenderer, fluidRenderer, posMutable, data, chunkMeshData, pack, blockOutput, offset, visGraph);
+						boxes.add(clamped);
 					}
 				}
+			}
+		}
 
-				blockRenderer.disableCache();
-				Set<ChunkSectionLayer> usedBlockLayers = new HashSet<>();
+		RebuildState state = new RebuildState(task, pack, data, chunkMeshData, meshing);
+		state.boxes.addAll(boxes);
 
-				this.getProfiler().popPush("rebuild_chunk_layers");
-				for (ChunkSectionLayer layerTmp : ChunkRenderLayers.BLOCK_RENDER_LAYERS)
+		if (meshing)
+		{
+			++schematicRenderChunksUpdated;
+
+			Vec3 cameraPos = task.getCameraPosSupplier().get();
+			state.camX = (float) cameraPos.x - this.position.getX();
+			state.camY = (float) cameraPos.y - this.position.getY();
+			state.camZ = (float) cameraPos.z - this.position.getZ();
+			state.bottomY = this.position.getY();
+			state.blockOutput = (bx, by, bz, quad, inst) ->
+			{
+				boolean translucent = Configs.Visuals.RENDER_BLOCKS_AS_TRANSLUCENT.getBooleanValue();
+				ChunkSectionLayer layer = translucent ? ChunkSectionLayer.TRANSLUCENT : quad.materialInfo().layer();
+				BufferBuilder builder = this.preRenderBlocks(pack, layer);
+
+				if (!data.isBlockLayerStarted(layer))
 				{
-					if (data.isBlockLayerStarted(layerTmp))
+					data.setBlockLayerStarted(layer);
+				}
+
+				builder.putBlockBakedQuad(bx, by, bz, quad, inst);
+			};
+			state.visGraph = new VisGraph();
+			state.blockRenderer = new BlockModelRendererSchematic();
+			state.fluidRenderer = new FluidModelRendererSchematic(BlockModelCacheSchematic.INSTANCE.fluidStateModelSet());
+			state.blockRenderer.toggleAO(true);
+			state.blockRenderer.toggleCulling(true);
+			state.blockRenderer.reload();
+		}
+
+		return state;
+	}
+
+	/**
+	 * Meshes positions until {@code deadlineNanos}.
+	 * @return true when every position has been meshed (or the task was cancelled)
+	 */
+	protected boolean continueRebuild(RebuildState state, long deadlineNanos)
+	{
+		if (!state.meshing)
+		{
+			return true;
+		}
+
+		if (state.task.getStatus() != ChunkRenderTaskSchematic.Status.COMPILING)
+		{
+			return true;
+		}
+
+		// The rebuild spans frames: always use this frame's profiler.
+		this.profiler = null;
+		this.getProfiler().push("rebuild_chunk_boxes");
+		this.buildingOverlays = state.overlays;
+		state.blockRenderer.enableCache();
+		int count = 0;
+
+		try
+		{
+			while (true)
+			{
+				if (state.positions == null || !state.positions.hasNext())
+				{
+					if (state.boxIndex >= state.boxes.size())
+					{
+						return true;
+					}
+
+					IntBoundingBox box = state.boxes.get(state.boxIndex++);
+					state.positions = BlockPos.MutableBlockPos.betweenClosed(
+							new BlockPos(box.minX(), box.minY(), box.minZ()),
+							new BlockPos(box.maxX(), box.maxY(), box.maxZ())).iterator();
+					continue;
+				}
+
+				BlockPos posMutable = state.positions.next();
+				// Fluid models and the overlay use the VertexConsumer#vertex(x, y, z) method.
+				// Fluid rendering and the overlay do not use the MatrixStack.
+				// Block models use the VertexConsumer#quad() method, and they use the MatrixStack.
+				Vec3 offset = new Vec3(posMutable.getX() & 0xF, posMutable.getY() - state.bottomY, posMutable.getZ() & 0xF);
+				this.renderBlocksAndOverlay(state.blockRenderer, state.fluidRenderer, posMutable, state.data,
+				                            state.chunkMeshData, state.pack, state.blockOutput, offset, state.visGraph);
+
+				if ((++count & 255) == 0 && System.nanoTime() >= deadlineNanos)
+				{
+					return false;
+				}
+			}
+		}
+		finally
+		{
+			state.blockRenderer.disableCache();
+			this.buildingOverlays = null;
+			this.getProfiler().pop();
+		}
+	}
+
+	protected void finishRebuild(RebuildState state)
+	{
+		ChunkRenderDataSchematic data = state.data;
+		ChunkMeshDataSchematic chunkMeshData = state.chunkMeshData;
+		ChunkRenderDispatcherBuffers pack = state.pack;
+
+		if (state.task.getStatus() != ChunkRenderTaskSchematic.Status.COMPILING)
+		{
+			this.profiler = null;
+			return;
+		}
+
+		this.profiler = null;
+		this.getProfiler().push("rebuild_chunk_finish");
+
+		if (state.meshing)
+		{
+			float x = state.camX;
+			float y = state.camY;
+			float z = state.camZ;
+			Set<ChunkSectionLayer> usedBlockLayers = new HashSet<>();
+
+			this.getProfiler().popPush("rebuild_chunk_layers");
+			for (ChunkSectionLayer layerTmp : ChunkRenderLayers.BLOCK_RENDER_LAYERS)
+			{
+				if (data.isBlockLayerStarted(layerTmp))
+				{
+					try
+					{
+						data.setBlockLayerUsed(layerTmp);
+						usedBlockLayers.add(layerTmp);
+						this.postRenderBlocks(layerTmp, x, y, z, data, chunkMeshData, pack);
+					}
+					catch (Exception e)
+					{
+						LOGGER.error("rebuildChunk() [VBO] failed to postRenderBlocks() for layer [{}] --> {}", layerTmp.label(), e.toString());
+					}
+				}
+			}
+
+			if (!state.overlays.isEmpty())
+			{
+				this.getProfiler().popPush("rebuild_chunk_overlays");
+				for (OverlayRenderType type : state.overlays)
+				{
+					if (data.isOverlayTypeStarted(type))
 					{
 						try
 						{
-							data.setBlockLayerUsed(layerTmp);
-							usedBlockLayers.add(layerTmp);
-							this.postRenderBlocks(layerTmp, x, y, z, data, chunkMeshData, pack);
+							data.setOverlayTypeUsed(type);
+							this.postRenderOverlay(type, x, y, z, data, chunkMeshData, pack);
 						}
 						catch (Exception e)
 						{
-							LOGGER.error("rebuildChunk() [VBO] failed to postRenderBlocks() for layer [{}] --> {}", layerTmp.label(), e.toString());
+							LOGGER.error("rebuildChunk() [VBO] failed to postRenderOverlay() for overlay type [{}] --> {}", type.name(), e.toString());
 						}
 					}
 				}
-
-				if (this.hasOverlay)
-				{
-					this.getProfiler().popPush("rebuild_chunk_overlays");
-					//if (GuiBase.isCtrlDown()) System.out.printf("postRenderOverlays\n");
-					for (OverlayRenderType type : this.existingOverlays)
-					{
-						if (data.isOverlayTypeStarted(type))
-						{
-							try
-							{
-								data.setOverlayTypeUsed(type);
-								this.postRenderOverlay(type, x, y, z, data, chunkMeshData, pack);
-							}
-							catch (Exception e)
-							{
-								LOGGER.error("rebuildChunk() [VBO] failed to postRenderOverlay() for overlay type [{}] --> {}", type.name(), e.toString());
-							}
-						}
-					}
-				}
-
-				chunkMeshData.updateVisibility(visGraph);
-				chunkMeshData.compileLayerDrawStates(usedBlockLayers);
-				chunkMeshData.compileOverlayDrawStates(this.existingOverlays);
 			}
+
+			chunkMeshData.updateVisibility(state.visGraph);
+			chunkMeshData.compileLayerDrawStates(usedBlockLayers);
+			chunkMeshData.compileOverlayDrawStates(state.overlays);
 		}
+
+		// Publish the overlay set together with the new mesh, so the draw loop never sees a half-built set.
+		this.existingOverlays.clear();
+		this.existingOverlays.addAll(state.overlays);
+		this.hasOverlay = !state.overlays.isEmpty();
 
 		this.getProfiler().pop();
 		this.profiler = null;
@@ -1198,8 +1320,16 @@ public class ChunkRendererSchematicVbo implements AutoCloseable
 
 	private BufferBuilder preRenderOverlay(ChunkRenderDispatcherBuffers pack, OverlayRenderType type)
 	{
-		this.existingOverlays.add(type);
-		this.hasOverlay = true;
+		if (this.buildingOverlays != null)
+		{
+			this.buildingOverlays.add(type);
+		}
+		else
+		{
+			this.existingOverlays.add(type);
+			this.hasOverlay = true;
+		}
+
 		return pack.getBuilder(type);
 	}
 
@@ -1492,6 +1622,12 @@ public class ChunkRendererSchematicVbo implements AutoCloseable
 
 		try
 		{
+			// Don't cancel a rebuild that is being meshed over several frames; it sorts its own output.
+			if (this.isRebuildInProgress())
+			{
+				return null;
+			}
+
 			if (this.compileTask == null || this.compileTask.getStatus() != ChunkRenderTaskSchematic.Status.PENDING)
 			{
 				if (this.compileTask != null && this.compileTask.getStatus() != ChunkRenderTaskSchematic.Status.DONE)

@@ -74,6 +74,11 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
     private final Set<ChunkPos> requiredChunks = new HashSet<>();
     private final Set<ChunkPos> recheckChunks = new LinkedHashSet<>();
     private final Map<ChunkPos, ChunkTally> chunkTallies = new HashMap<>();
+    /** The (layer-clamped) boxes each verified chunk was compared over; block changes outside them are ignored. */
+    private final Map<ChunkPos, List<IntBoundingBox>> verifiedBoxes = new HashMap<>();
+    /** When each chunk was last rechecked; bursts of block changes in one chunk are merged into one recheck. */
+    private final Map<ChunkPos, Long> lastRecheckNanos = new HashMap<>();
+    private static final long RECHECK_INTERVAL_NS = 1_000_000_000L;
     private ChunkTally currentTally;
     private ExecutorService scanWorkers;
     private final Map<ChunkPos, CompletableFuture<ChunkComparison>> scanJobs = new LinkedHashMap<>();
@@ -472,6 +477,8 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
         this.requiredChunks.clear();
         this.recheckChunks.clear();
         this.chunkTallies.clear();
+        this.verifiedBoxes.clear();
+        this.lastRecheckNanos.clear();
 
         this.missingBlocksPositions.clear();
         this.diffBlocksPositions.clear();
@@ -498,7 +505,19 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
     public void markBlockChanged(BlockPos pos)
     {
         if (this.verificationStarted && !this.verificationActive && !this.finished) return;
-        this.markChunkChanged(ChunkPos.containing(pos));
+        ChunkPos chunk = ChunkPos.containing(pos);
+        List<IntBoundingBox> boxes = this.verifiedBoxes.get(chunk);
+        if (boxes != null)
+        {
+            boolean inside = false;
+            for (IntBoundingBox box : boxes)
+            {
+                if (box.contains(pos)) { inside = true; break; }
+            }
+            // A change outside the compared volume (e.g. a farm next to the build) can't change the result.
+            if (!inside) return;
+        }
+        this.markChunkChanged(chunk);
     }
 
     public void markChunkChanged(ChunkPos chunk)
@@ -519,9 +538,12 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
         {
             ChunkPos pos = iterator.next();
             if (this.scanJobs.containsKey(pos)) continue;
+            Long last = this.lastRecheckNanos.get(pos);
+            if (last != null && start - last < RECHECK_INTERVAL_NS) continue;
             iterator.remove();
             if (WorldUtils.isClientChunkLoaded(this.worldClient, pos.x(), pos.z()))
             {
+                this.lastRecheckNanos.put(pos, System.nanoTime());
                 this.scanChunk(pos, this.worldClient.getChunk(pos.x(), pos.z()));
                 this.requiredChunks.remove(pos);
                 ++processed;
@@ -565,7 +587,10 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
     {
         Map<String, IntBoundingBox> enabledBoxes = this.schematicPlacement.getBoxesWithinChunk(pos.x(), pos.z(), VERIFY_REGIONS);
         if (enabledBoxes.isEmpty())
+        {
+            this.verifiedBoxes.put(pos, List.of());
             return () -> new ChunkComparison(Map.of(), Map.of(), List.of(), 0, 0, 0);
+        }
         List<IntBoundingBox> boxes = new ArrayList<>();
         LayerRange range = DataManager.getRenderLayerRange();
         boolean ranged = this.schematicPlacement.getSchematicVerifierType() == BlockInfoListType.RENDER_LAYERS;
@@ -583,6 +608,7 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
         }
         int minY = this.worldClient.getMinY(), maxY = this.worldClient.getMaxY() + 1;
         boxes.removeIf(box -> box.maxY() < minY || box.minY() >= maxY);
+        this.verifiedBoxes.put(pos, List.copyOf(boxes));
         if (boxes.isEmpty())
             return () -> new ChunkComparison(Map.of(), Map.of(), List.of(), 0, 0, 0);
 

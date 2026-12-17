@@ -1224,5 +1224,7 @@
   "litematica.config.generic.name.chunkProviderWorkers": "Chunk provider / verifier workers",
   "litematica.config.generic.comment.chunkProviderWorkers": "Worker threads for verifier snapshot comparisons and chunk decompression. Start a new scan after changing.",
   "litematica.config.generic.name.schematicScanBudgetMs": "Schematic scan budget (ms)",
-  "litematica.config.generic.comment.schematicScanBudgetMs": "Per-tick budget per client scan/decode stage, checked between chunks. Higher values can reduce FPS."
+  "litematica.config.generic.comment.schematicScanBudgetMs": "Per-tick budget per client scan/decode stage, checked between chunks. Higher values can reduce FPS.",
+  "litematica.config.generic.name.schematicRenderBudgetMs": "Schematic render budget (ms)",
+  "litematica.config.generic.comment.schematicRenderBudgetMs": "Render-thread time per frame spent building schematic chunk meshes.\nA large schematic chunk is built over several frames, the old mesh stays\nvisible until the new one is done. Higher values update faster but lower FPS."
 }

@@ -121,6 +121,23 @@ public class SchematicWorldRefresher implements IRangeChangeListener
         }
     }
 
+    /**
+     * A client block change only alters the schematic mesh (missing/extra/wrong overlays) at that position,
+     * so changes outside every rendered placement box (farms, fluids next to the build) need no rebuild.
+     */
+    private static boolean isInsideRenderedPart(SchematicPlacementManager manager, BlockPos pos, int chunkX, int chunkZ)
+    {
+        for (SchematicPlacementManager.PlacementPart part : manager.getPlacementPartsInChunk(chunkX, chunkZ))
+        {
+            if (part.bb.contains(pos))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public void markSchematicChunkForRenderUpdate(BlockPos pos)
     {
         WorldSchematic world = SchematicWorldHandler.getSchematicWorld();
@@ -133,7 +150,8 @@ public class SchematicWorldRefresher implements IRangeChangeListener
             //Litematica.debugLog("SchematicWorldRefresher#markSchematicChunkForRenderUpdate({}, {})", chunkX, chunkZ);
 
             if (world.getChunkSource().hasChunk(chunkX, chunkZ) &&
-                manager.canHandleChunk(this.mc.level, chunkX, chunkZ))
+                manager.canHandleChunk(this.mc.level, chunkX, chunkZ) &&
+                isInsideRenderedPart(manager, pos, chunkX, chunkZ))
             {
                 world.scheduleChunkRenders(chunkX, chunkZ);
             }

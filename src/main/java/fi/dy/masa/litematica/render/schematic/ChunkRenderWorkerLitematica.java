@@ -31,12 +31,30 @@ public class ChunkRenderWorkerLitematica
 //        LOGGER.error("[LW] init()");
     }
 
+    /** A rebuild that is meshed over several frames, see {@link ChunkRendererSchematicVbo.RebuildState}. */
+    protected record ActiveRebuild(ChunkRenderTaskSchematic task, ChunkRenderDispatcherBuffers pack,
+                                   ChunkRendererSchematicVbo.RebuildState state) {}
+
+    /** Runs a task to completion on the calling thread. */
     protected void processTask(final ChunkRenderTaskSchematic task) throws InterruptedException
     {
-//        profiler.push("process_task");
+        ActiveRebuild active = this.startTask(task);
+
+        if (active != null)
+        {
+            this.continueRebuild(active, Long.MAX_VALUE);
+        }
+    }
+
+    /**
+     * Starts a task. Transparency resorts run to completion here; a chunk rebuild returns its state,
+     * to be meshed with {@link #continueRebuild} over as many frames as it needs.
+     */
+    @Nullable
+    protected ActiveRebuild startTask(final ChunkRenderTaskSchematic task) throws InterruptedException
+    {
         task.getLock().lock();
 
-//        LOGGER.warn("[LW] processTask() task [{}] / [{}]", task.getType().name(), task.getStatus().name());
         try
         {
             if (task.getStatus() != ChunkRenderTaskSchematic.Status.PENDING)
@@ -46,8 +64,7 @@ public class ChunkRenderWorkerLitematica
                     LOGGER.warn("Chunk render task was {} when I expected it to be pending; ignoring task", (Object) task.getStatus());
                 }
 
-//                profiler.pop();
-                return;
+                return null;
             }
 
             task.setStatus(ChunkRenderTaskSchematic.Status.COMPILING);
@@ -62,34 +79,81 @@ public class ChunkRenderWorkerLitematica
         if (entity == null)
         {
             task.finish();
+            return null;
         }
-        else
+
+        ChunkRenderTaskSchematic.Type taskType = task.getType();
+        ChunkRenderDispatcherBuffers pack = this.chunkRenderDispatcher.allocateBufferPack();
+
+        if (taskType == ChunkRenderTaskSchematic.Type.REBUILD_CHUNK)
         {
-            ChunkRenderTaskSchematic.Type taskType = task.getType();
-	        ChunkRenderDispatcherBuffers pack = this.chunkRenderDispatcher.allocateBufferPack();
-            ChunkPos cp = task.getChunkPos();
-            ChunkRenderGpuUploader uploader = LitematicaRenderer.getInstance()
-                                                                .getWorldRenderer()
-                                                                .getChunkRendererGpuDispatcher()
-                                                                .addOrGetUploader(cp.x(), cp.z());
+            ChunkRendererSchematicVbo.RebuildState state = task.getRenderChunk().startRebuild(task, pack);
 
-//            profiler.popPush("run_task_now_" + taskType.name());
-            if (taskType == ChunkRenderTaskSchematic.Type.REBUILD_CHUNK)
+            if (state == null)
             {
-//                LOGGER.warn("[LW] (REBUILD_CHUNK) --> [VBO]");
-                if (!uploader.isEmpty())
-                {
-                    uploader.clear();
-                }
-
-                task.getRenderChunk().rebuildChunk(task, pack);
-            }
-            else if (taskType == ChunkRenderTaskSchematic.Type.RESORT_TRANSPARENCY)
-            {
-//                LOGGER.warn("[LW] (RESORT_TRANSPARENCY) --> [VBO]");
-                task.getRenderChunk().resortTransparency(task, pack);
+                this.chunkRenderDispatcher.freeBufferPack(pack);
+                return null;
             }
 
+            return new ActiveRebuild(task, pack, state);
+        }
+
+        task.getRenderChunk().resortTransparency(task, pack);
+        this.completeTask(task, pack, getUploader(task), taskType);
+        return null;
+    }
+
+    /**
+     * Meshes more of a rebuild until {@code deadlineNanos}; uploads it when it's complete.
+     * @return true when the rebuild is complete (or was cancelled) and {@code active} is no longer in use
+     */
+    protected boolean continueRebuild(ActiveRebuild active, long deadlineNanos) throws InterruptedException
+    {
+        ChunkRendererSchematicVbo renderer = active.state().renderer();
+
+        if (active.task().getStatus() != ChunkRenderTaskSchematic.Status.COMPILING)
+        {
+            // Cancelled (renderer cleared or moved); the previous mesh is still in place.
+            this.chunkRenderDispatcher.freeBufferPack(active.pack());
+            return true;
+        }
+
+        if (!renderer.continueRebuild(active.state(), deadlineNanos))
+        {
+            return false;
+        }
+
+        renderer.finishRebuild(active.state());
+
+        if (active.task().getStatus() != ChunkRenderTaskSchematic.Status.COMPILING)
+        {
+            this.chunkRenderDispatcher.freeBufferPack(active.pack());
+            return true;
+        }
+
+        // Clear the old GPU buffers only now, right before the new mesh is uploaded, so the column
+        // keeps rendering while it is rebuilt. Fetched now: the uploader may have been replaced meanwhile.
+        ChunkRenderGpuUploader uploader = getUploader(active.task());
+
+        if (!uploader.isEmpty())
+        {
+            uploader.clear();
+        }
+
+        this.completeTask(active.task(), active.pack(), uploader, ChunkRenderTaskSchematic.Type.REBUILD_CHUNK);
+        return true;
+    }
+
+    private static ChunkRenderGpuUploader getUploader(ChunkRenderTaskSchematic task)
+    {
+        ChunkPos cp = task.getChunkPos();
+        return LitematicaRenderer.getInstance().getWorldRenderer().getChunkRendererGpuDispatcher().addOrGetUploader(cp.x(), cp.z());
+    }
+
+    private void completeTask(final ChunkRenderTaskSchematic task, ChunkRenderDispatcherBuffers pack,
+                              ChunkRenderGpuUploader uploader, ChunkRenderTaskSchematic.Type taskType)
+    {
+        {
             task.getLock().lock();
 
             try
@@ -101,7 +165,7 @@ public class ChunkRenderWorkerLitematica
                         LOGGER.warn("Chunk render task was {} when I expected it to be compiling; aborting task", (Object) task.getStatus());
                     }
 
-//                    profiler.pop();
+                    this.chunkRenderDispatcher.freeBufferPack(pack);
                     return;
                 }
 
