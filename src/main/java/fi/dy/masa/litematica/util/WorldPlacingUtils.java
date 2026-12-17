@@ -112,8 +112,21 @@ public class WorldPlacingUtils
                                                               SchematicPlacement schematicPlacement,
                                                               SubRegionPlacement placement)
     {
+        return placeBlocksToProtoChunk(chunk, chunkPos, regionName, container, blockEntityMap, origin,
+                                       schematicPlacement, placement, SubRegionPlacement.RequiredEnabled.PLACEMENT_ENABLED);
+    }
+
+    public static ProtoChunkSchematic placeBlocksToProtoChunk(@Nonnull ProtoChunkSchematic chunk,
+                                                              ChunkPos chunkPos, String regionName,
+                                                              LitematicaBlockStateContainer container,
+                                                              Map<BlockPos, CompoundData> blockEntityMap,
+                                                              BlockPos origin,
+                                                              SchematicPlacement schematicPlacement,
+                                                              SubRegionPlacement placement,
+                                                              SubRegionPlacement.RequiredEnabled required)
+    {
         ReplaceBehavior replace = (ReplaceBehavior) Configs.Generic.PLACEMENT_REPLACE_BEHAVIOR.getOptionListValue();
-        IntBoundingBox bounds = schematicPlacement.getBoxWithinChunkForRegion(regionName, chunkPos.x(), chunkPos.z());
+        IntBoundingBox bounds = schematicPlacement.getBoxWithinChunkForRegion(regionName, chunkPos.x(), chunkPos.z(), required);
         Vec3i regionSize = schematicPlacement.getSchematic().getAreaSizeAsVec3i(regionName);
 
         if (bounds == null || container == null || blockEntityMap == null || regionSize == null)

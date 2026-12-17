@@ -143,7 +143,7 @@ public class SubRegionPlacement
             return true;
         }
 
-        if (required == RequiredEnabled.PLACEMENT_ENABLED)
+        if (required == RequiredEnabled.PLACEMENT_ENABLED || required == RequiredEnabled.REGION_ENABLED)
         {
             return this.isEnabled();
         }
@@ -317,6 +317,8 @@ public class SubRegionPlacement
     {
         ANY,
         PLACEMENT_ENABLED,
-        RENDERING_ENABLED
+        RENDERING_ENABLED,
+        /** Enabled sub-regions, whether or not the placement itself is enabled (used by the verifier). */
+        REGION_ENABLED
     }
 }

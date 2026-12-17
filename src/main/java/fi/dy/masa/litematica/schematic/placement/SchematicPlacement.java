@@ -211,7 +211,7 @@ public class SchematicPlacement
     {
 	    return switch (required)
 	    {
-		    case ANY -> true;
+		    case ANY, REGION_ENABLED -> true;
 		    case PLACEMENT_ENABLED -> this.isEnabled();
 		    default -> this.isEnabled() && this.enableRender && Configs.Visuals.ENABLE_RENDERING.getBooleanValue();
 	    };

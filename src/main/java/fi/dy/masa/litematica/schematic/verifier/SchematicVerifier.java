@@ -44,6 +44,12 @@ import fi.dy.masa.litematica.world.WorldSchematic;
 public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
 {
     private static final List<SchematicVerifier> ACTIVE_VERIFIERS = new ArrayList<>();
+    /**
+     * The expected blocks are built straight from the placement, so verification does not need the placement
+     * to be enabled or rendered. Using PLACEMENT_ENABLED here made a disabled placement verify nothing, and made
+     * every recheck of a disabled placement's chunk (block update, chunk reload) wipe that chunk's results.
+     */
+    private static final SubRegionPlacement.RequiredEnabled VERIFY_REGIONS = SubRegionPlacement.RequiredEnabled.REGION_ENABLED;
 
     private final Map<Pair<BlockState, BlockState>, MismatchGroup> missingBlocksPositions = new HashMap<>();
     private final Map<Pair<BlockState, BlockState>, MismatchGroup> extraBlocksPositions = new HashMap<>();
@@ -342,7 +348,7 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
             this.verificationStarted = true;
             this.recheckChunks.clear();
             if (this.schematicPlacement != null)
-                this.requiredChunks.addAll(this.schematicPlacement.getTouchedChunks(SubRegionPlacement.RequiredEnabled.PLACEMENT_ENABLED));
+                this.requiredChunks.addAll(this.schematicPlacement.getTouchedChunks(VERIFY_REGIONS));
             fi.dy.masa.litematica.Litematica.LOGGER.warn("Verifier scan failed", e);
             fi.dy.masa.malilib.util.InfoUtils.showGuiOrInGameMessage(MessageType.ERROR,
                 "litematica.message.chunk_provider_error", "Verifier paused: " + e.getMessage());
@@ -373,7 +379,7 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
             this.remote = new fi.dy.masa.litematica.network.RemoteChunkSession(false, true);
 
         this.setCompletionListener(completionListener);
-        this.requiredChunks.addAll(schematicPlacement.getTouchedChunks(SubRegionPlacement.RequiredEnabled.PLACEMENT_ENABLED));
+        this.requiredChunks.addAll(schematicPlacement.getTouchedChunks(VERIFY_REGIONS));
         this.totalRequiredChunks = this.requiredChunks.size();
         this.verificationStarted = true;
 
@@ -435,7 +441,7 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
     public boolean refreshLoadedChunks()
     {
         if (this.worldClient == null || this.worldClient != this.mc.level || this.schematicPlacement == null) return false;
-        for (ChunkPos pos : this.schematicPlacement.getTouchedChunks(SubRegionPlacement.RequiredEnabled.PLACEMENT_ENABLED))
+        for (ChunkPos pos : this.schematicPlacement.getTouchedChunks(VERIFY_REGIONS))
             if (WorldUtils.isClientChunkLoaded(this.worldClient, pos.x(), pos.z())) this.recheckChunks.add(pos);
         return true;
     }
@@ -557,7 +563,7 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
 
     private java.util.function.Supplier<ChunkComparison> prepareComparison(ChunkPos pos, ChunkAccess actual, boolean copyActual)
     {
-        Map<String, IntBoundingBox> enabledBoxes = this.schematicPlacement.getBoxesWithinChunk(pos.x(), pos.z());
+        Map<String, IntBoundingBox> enabledBoxes = this.schematicPlacement.getBoxesWithinChunk(pos.x(), pos.z(), VERIFY_REGIONS);
         if (enabledBoxes.isEmpty())
             return () -> new ChunkComparison(Map.of(), Map.of(), List.of(), 0, 0, 0);
         List<IntBoundingBox> boxes = new ArrayList<>();
@@ -596,7 +602,7 @@ public class SchematicVerifier extends TaskBase implements IInfoHudRenderer
             var sub = this.schematicPlacement.getRelativeSubRegionPlacement(name);
             var container = this.schematicPlacement.getSchematic().getSubRegionContainer(name);
             if (sub == null || container == null || WorldPlacingUtils.placeBlocksToProtoChunk(expected, pos, name,
-                container, Map.of(), this.schematicPlacement.getOrigin(), this.schematicPlacement, sub) == null)
+                container, Map.of(), this.schematicPlacement.getOrigin(), this.schematicPlacement, sub, VERIFY_REGIONS) == null)
                 throw new IllegalStateException("Cannot rebuild region '" + name + "' in chunk " + pos + "; re-enable or reload the placement and refresh");
         }
         LevelChunkSection[] actualSections = actual.getSections();
