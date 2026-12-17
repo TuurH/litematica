@@ -54,7 +54,8 @@ snapshotsPerTick=16
 compressionThreads=4
 compressionLevel=6
 captureBudgetMs=8
-sendKiBPerSecond=1024
+uploadLimitMbit=10
+uploadHeadroomPercent=10
 maxBufferedMiB=64
 ```
 
@@ -120,10 +121,12 @@ Litematica → Configuration → Generic:
 | `schematicScanBudgetMs` | 8 | 1–45 | Time per tick for each scan/decode stage, checked between chunks. |
 
 Server options use `config/litematica-chunk-provider.properties`, shown above.
-`sendKiBPerSecond` is the upload for chunk snapshots of all players together (default 1024 KiB/s,
-about 8 Mbit/s); `0` leaves only each player's connection as the limit. Chunks are sent in fragments,
-round-robin over everyone waiting, and only while the player's connection has room, so game packets
-are never stuck behind snapshot data.
+`uploadLimitMbit` is the server's whole upload in Mbit/s (default 10). The server measures what every
+player connection actually sends and gives chunk snapshots all of the upload that game traffic is not
+using, minus `uploadHeadroomPercent` (default 10) for bursts and TCP/IP overhead. Game traffic keeps
+priority: when players load terrain, snapshot sending slows down. `uploadLimitMbit=0` removes the limit
+and leaves only each connection's own backpressure. Chunks are sent in fragments, round-robin over every
+player waiting, and only while that player's connection has room.
 Increasing the request window can hide network latency. Increasing capture and
 scan budgets trades server tick time and client frame time for throughput.
 Compression level 6 (default since server 1.2.0) roughly halves traffic compared to 1 for a little
@@ -196,9 +199,9 @@ Verifier rendering and the upstream line-width default are unchanged. Set Visual
 
 ## chunkprovider.6 / server 1.2.0
 
-- Server: snapshot upload is limited by `sendKiBPerSecond` (replaces `sendMiBPerTick`, which was effectively
-  unlimited and filled the server's uplink, lagging every player). Sends are fair between players and wait
-  for the connection to have room. Existing configs are migrated; `compressionLevel=1` becomes 6.
+- Server: snapshots use the upload that game traffic leaves free, within `uploadLimitMbit` (replaces
+  `sendMiBPerTick`, which was effectively unlimited and filled the server's uplink, lagging every player).
+  Sends are fair between players and wait for the connection to have room. Existing configs are migrated; `compressionLevel=1` becomes 6.
   The protocol is unchanged: the 1.2.0 server works with chunkprovider.3 and newer clients and vice versa.
 - Verifier: the expected blocks of each chunk are built on the comparison workers instead of the client
   thread, which was the bottleneck for remote verification of large schematics.

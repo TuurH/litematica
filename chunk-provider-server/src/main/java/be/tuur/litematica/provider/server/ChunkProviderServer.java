@@ -43,12 +43,23 @@ public final class ChunkProviderServer implements ModInitializer {
     private int workers = 4;
     private int compressionLevel = 1;
     private int captureBudgetMs = 8;
-    /** Total upload for all players together. Chunk replies share the server's uplink with normal game traffic. */
-    private int sendKiBPerSecond = 1024;
+    /**
+     * The server's total upload in Mbit/s (0 = unknown: only each connection's own backpressure limits sends).
+     * Chunk replies get whatever part of it normal game traffic is not using at the moment.
+     */
+    private int uploadLimitMbit = 10;
+    /** Share of the upload kept free for bursts of game traffic and TCP/IP overhead. */
+    private int uploadHeadroomPercent = 10;
     private long sendTokens;
     private int sendRotation;
+    /** Bytes written to all player sockets (game traffic and chunk replies), counted on the netty threads. */
+    private final java.util.concurrent.atomic.AtomicLong wireBytes = new java.util.concurrent.atomic.AtomicLong();
+    private long providerBytesThisTick;
+    /** Smoothed bytes per tick: all traffic, and chunk replies only (time constant about 5 ticks). */
+    private double wireRate, providerRate;
+    private static final String COUNTER = "litematica_provider_upload_counter";
     /** Smallest reply fragment; a chunk is still sent in at most 16 parts, as every client accepts. */
-    private static final int MIN_PART = 32 * 1024;
+    private static final int MIN_PART = 16 * 1024;
     private long bufferedBytes;
     private final java.util.concurrent.atomic.AtomicLong compressorBytes = new java.util.concurrent.atomic.AtomicLong();
     private long maxBufferedBytes = 64L * 1024 * 1024;
@@ -63,6 +74,7 @@ public final class ChunkProviderServer implements ModInitializer {
         ServerLifecycleEvents.SERVER_STARTING.register(server -> compressors = Executors.newFixedThreadPool(workers,
             Thread.ofPlatform().daemon().name("Litematica chunk compressor-", 0).factory()));
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
+            countUpload(handler.player);
             if (ServerPlayNetworking.canSend(handler.player, Limits.TYPE)) ServerPlayNetworking.send(handler.player, new Limits(Math.min(perPlayer, maxConcurrent)));
         });
         ServerPlayNetworking.registerGlobalReceiver(Request.TYPE, (request, context) -> receive(context.player(), request));
@@ -87,6 +99,7 @@ public final class ChunkProviderServer implements ModInitializer {
             if (version < 3) {
                 // v2 had sendMiBPerTick=8 (160 MiB/s, effectively unlimited) and fast-but-large compression.
                 config.remove("sendMiBPerTick");
+                config.remove("sendKiBPerSecond");
                 if (config.getProperty("compressionLevel", "1").equals("1")) config.setProperty("compressionLevel", "6");
             }
             config.setProperty("configVersion", "3");
@@ -96,7 +109,8 @@ public final class ChunkProviderServer implements ModInitializer {
             workers = integer(config, "compressionThreads", 4, 1, 16);
             compressionLevel = integer(config, "compressionLevel", 6, 0, 9);
             captureBudgetMs = integer(config, "captureBudgetMs", 8, 1, 45);
-            sendKiBPerSecond = integer(config, "sendKiBPerSecond", 1024, 0, 1048576);
+            uploadLimitMbit = integer(config, "uploadLimitMbit", 10, 0, 100000);
+            uploadHeadroomPercent = integer(config, "uploadHeadroomPercent", 10, 0, 90);
             maxBufferedBytes = integer(config, "maxBufferedMiB", 64, 32, 512) * 1024L * 1024;
             chunksPerTick = integer(config, "snapshotsPerTick", 16, 1, 128);
             config.setProperty("permissionLevel", "" + permissionLevel);
@@ -106,11 +120,13 @@ public final class ChunkProviderServer implements ModInitializer {
             config.setProperty("compressionThreads", "" + workers);
             config.setProperty("compressionLevel", "" + compressionLevel);
             config.setProperty("captureBudgetMs", "" + captureBudgetMs);
-            config.setProperty("sendKiBPerSecond", "" + sendKiBPerSecond);
+            config.setProperty("uploadLimitMbit", "" + uploadLimitMbit);
+            config.setProperty("uploadHeadroomPercent", "" + uploadHeadroomPercent);
             config.setProperty("maxBufferedMiB", "" + (maxBufferedBytes / (1024 * 1024)));
             try (Writer w = Files.newBufferedWriter(path)) {
                 config.store(w, "Restart to apply. permissionLevel=0 permits all players; default 2 requires game-master permission.\n" +
-                    "sendKiBPerSecond is the total chunk upload for all players together (0 = only limited by each connection).");
+                    "uploadLimitMbit is the server's whole upload (0 = unknown). Chunk replies use what game traffic leaves free,\n" +
+                    "minus uploadHeadroomPercent.");
             }
         } catch (IOException | IllegalArgumentException e) { LOG.warn("Cannot read chunk provider config; using defaults", e); }
     }
@@ -210,14 +226,26 @@ public final class ChunkProviderServer implements ModInitializer {
     }
 
     /**
-     * Sends reply fragments round-robin over all ready chunks (so players share the upload fairly), within
-     * {@code sendKiBPerSecond} for the whole server, and only while a player's connection is writable. Queuing
-     * whole chunks regardless of the link speed saturated the uplink and lagged everyone, including the
-     * requesting player's own game packets.
+     * Sends reply fragments round-robin over all ready chunks (so players share the upload fairly), and only
+     * while a player's connection is writable. With {@code uploadLimitMbit} set, replies get the part of the
+     * upload that game traffic is not using: all bytes written to player sockets are measured, and the chunk
+     * replies' own share is subtracted, so game packets keep priority while spare upload goes to chunks.
+     * Sending without a limit filled the uplink and lagged every player.
      */
     private void send(List<Map.Entry<Key, Pending>> ready) {
-        long perTick = sendKiBPerSecond == 0 ? Integer.MAX_VALUE : Math.max(1, sendKiBPerSecond * 1024L / 20);
-        sendTokens = Math.min(sendTokens + perTick, Math.max(perTick * 5, ProviderProtocol.MAX_PART));
+        long wire = wireBytes.getAndSet(0);
+        wireRate += (wire - wireRate) * 0.2;
+        providerRate += (providerBytesThisTick - providerRate) * 0.2;
+        providerBytesThisTick = 0;
+        long perTick;
+        if (uploadLimitMbit == 0) perTick = Integer.MAX_VALUE;
+        else {
+            double link = uploadLimitMbit * 1_000_000.0 / 8 / 20;
+            double game = Math.max(0, wireRate - providerRate);
+            // Never fully starve replies: a twentieth of the link is always available to them.
+            perTick = (long) Math.max(link / 20, link * (100 - uploadHeadroomPercent) / 100 - game);
+        }
+        sendTokens = Math.min(sendTokens + perTick, perTick * 2);
         if (ready.isEmpty()) { sendTokens = Math.min(sendTokens, perTick); return; }
         int rotation = Math.floorMod(sendRotation++, ready.size());
         Collections.rotate(ready, -rotation);
@@ -236,10 +264,26 @@ public final class ChunkProviderServer implements ModInitializer {
                 ServerPlayNetworking.send(p.player, new Reply(p.request.session(), p.request.sequence(), p.request.x(), p.request.z(),
                     p.part++, total, "", Arrays.copyOfRange(compressed, from, to)));
                 sendTokens -= to - from;
+                providerBytesThisTick += to - from;
                 progress = true;
                 if (p.part >= total) { p.compressed = null; remove(entry.getKey()); }
             }
         }
+    }
+
+    /** Counts the bytes this player's socket sends, closest to the wire (after compression and encryption). */
+    private void countUpload(ServerPlayer player) {
+        var channel = player.connection.connection.channel;
+        if (channel == null) return;
+        channel.eventLoop().execute(() -> {
+            if (channel.pipeline().get(COUNTER) != null) return;
+            channel.pipeline().addFirst(COUNTER, new io.netty.channel.ChannelOutboundHandlerAdapter() {
+                @Override public void write(io.netty.channel.ChannelHandlerContext ctx, Object msg, io.netty.channel.ChannelPromise promise) {
+                    if (msg instanceof io.netty.buffer.ByteBuf buf) wireBytes.addAndGet(buf.readableBytes());
+                    ctx.write(msg, promise);
+                }
+            });
+        });
     }
 
     private static boolean writable(ServerPlayer player) {
