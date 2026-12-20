@@ -70,6 +70,26 @@ public class ChunkRenderDispatcherLitematica
      * Builds and uploads queued chunk meshes. Meshing is limited to {@code schematicRenderBudgetMs} per frame
      * (even with renderThreadNoTimeout); a chunk column that needs more is continued on the next frame.
      */
+    private void runAllPendingUploads()
+    {
+        while (true)
+        {
+            PendingUpload upload;
+
+            synchronized (this.queueChunkUploads)
+            {
+                upload = this.queueChunkUploads.poll();
+            }
+
+            if (upload == null)
+            {
+                return;
+            }
+
+            upload.uploadTask.run();
+        }
+    }
+
     protected boolean runChunkUploads(long finishTimeNano)
     {
         boolean ranTasks = false;
@@ -90,6 +110,9 @@ public class ChunkRenderDispatcherLitematica
                     {
                         this.activeRebuild = null;
                         processedTask = true;
+                        // The column's GPU buffers were just cleared for the new mesh: upload every layer now,
+                        // not one per frame, or the column is drawn with layers missing in between.
+                        this.runAllPendingUploads();
                     }
                     else
                     {

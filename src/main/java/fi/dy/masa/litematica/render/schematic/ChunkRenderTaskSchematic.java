@@ -70,6 +70,12 @@ public class ChunkRenderTaskSchematic implements Comparable<ChunkRenderTaskSchem
         return this.getRenderChunk().getChunkPos();
     }
 
+    /** Points this task at the render data its rebuild produced, without clearing the previous one. */
+    protected void setChunkRenderData(ChunkRenderDataSchematic data)
+    {
+        this.chunkRenderData.set(data);
+    }
+
     protected void updateChunkRenderData(ChunkRenderDataSchematic data)
     {
 //        LOGGER.warn("[Task] updateChunkRenderData() type: [{}]", this.type.name());

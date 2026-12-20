@@ -141,6 +141,11 @@ public class ChunkRendererSchematicVbo implements AutoCloseable
 	protected void updateChunkRenderData(ChunkRenderDataSchematic data)
 	{
 //        LOGGER.warn("[VBO] updateChunkRenderData()");
+		if (data == this.chunkRenderData)
+		{
+			return;
+		}
+
 		this.chunkRenderDataLock.lock();
 
 		try
@@ -395,6 +400,9 @@ public class ChunkRendererSchematicVbo implements AutoCloseable
 	@Nullable
 	protected RebuildState startRebuild(ChunkRenderTaskSchematic task, ChunkRenderDispatcherBuffers pack)
 	{
+		// The new mesh goes into fresh render data. The renderer's current data is the one being drawn, so it
+		// must not be cleared here: with the rebuild meshed over several frames, the column would vanish until
+		// the rebuild finished (flickering whenever anything in it changed). finishRebuild swaps the data.
 		ChunkRenderDataSchematic data = new ChunkRenderDataSchematic();
 		task.getLock().lock();
 
@@ -404,13 +412,6 @@ public class ChunkRendererSchematicVbo implements AutoCloseable
 			{
 				return null;
 			}
-
-			if (task.getChunkRenderData() != null)
-			{
-				task.getChunkRenderData().clearAll();
-			}
-
-			task.updateChunkRenderData(data);
 		}
 		finally
 		{
@@ -655,8 +656,17 @@ public class ChunkRendererSchematicVbo implements AutoCloseable
 		}
 		finally
 		{
-			this.updateChunkRenderData(data);
+			// A finished rebuild always replaces what is drawn (the comparator in updateChunkRenderData can
+			// reject a rebuild finished in the same game tick). The old data is freed only now.
+			ChunkRenderDataSchematic oldData = this.chunkRenderData;
+			this.chunkRenderData = data;
 			this.chunkRenderDataLock.unlock();
+			state.task.setChunkRenderData(data);
+
+			if (oldData != null && oldData != data && oldData != ChunkRenderDataSchematic.EMPTY)
+			{
+				oldData.clearAll();
+			}
 		}
 
 		if (this.worldRenderer.getChunkSchematicState(this.chunkPosition.x(), this.chunkPosition.z()).atLeast(ChunkSchematicState.RENDERED))

@@ -8,7 +8,7 @@ plus an independent server companion. Both use the upstream LGPLv3 license.
 
 | Location | Install |
 | --- | --- |
-| Client | Replace the existing Litematica jar with `litematica-fabric-26.3-CLIENT-0.29.2+chunkprovider.6.jar`. Keep MaLiLib 0.30.3 or compatible 0.30.x. Install Fabric API 0.166.2+26.3. |
+| Client | Replace the existing Litematica jar with `litematica-fabric-26.3-CLIENT-0.29.2+chunkprovider.7.jar`. Keep MaLiLib 0.30.3 or compatible 0.30.x. Install Fabric API 0.166.2+26.3. |
 | Server | Add `litematica-chunk-provider-SERVER-1.2.0+26.3.jar` and Fabric API 0.166.2+26.3 to `mods`, then restart. The server does not need Litematica or MaLiLib. |
 
 Minecraft 26.3, Fabric Loader 0.19.5 and Java 25 are the build/test targets.
@@ -208,3 +208,10 @@ Verifier rendering and the upstream line-width default are unchanged. Set Visual
 - Verifier: a provider error no longer stops the verification. The session is reopened with a backoff,
   timeouts count from the last received fragment, and the info HUD shows why far chunks are waiting
   (server mod missing, permission denied, or the last error).
+
+## chunkprovider.7
+
+- Schematic rendering no longer flickers while things in it change. A rebuild cleared the column's current
+  render data when it started; since chunkprovider.5 meshes a rebuild over several frames, the column was
+  missing for those frames. The old mesh now stays on screen until the new one replaces it, and all layers
+  of a finished rebuild are uploaded at once instead of one per frame.
